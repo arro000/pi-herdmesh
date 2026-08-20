@@ -1,0 +1,61 @@
+{
+  "name": "pi-herdmesh",
+  "version": "0.2.0",
+  "type": "module",
+  "description": "Visible, lifecycle-safe Pi subagents orchestrated through Herdr.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "pi-package",
+    "pi-coding-agent",
+    "herdr",
+    "subagents",
+    "multi-agent"
+  ],
+  "files": [
+    "assets",
+    "index.ts",
+    "herdmesh.ts",
+    "lifecycle.ts",
+    "herdr.ts",
+    "profiles.ts",
+    "registry.ts",
+    "result-store.ts",
+    "types.ts",
+    "intercom",
+    "README.md",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
+    "THIRD_PARTY_NOTICES.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "tsx test.mjs && tsx result-store.test.mjs && tsx --test lifecycle.e2e.test.mjs && npm run test:intercom",
+    "test:intercom": "tsx --test intercom/broker/client.test.ts intercom/broker/client-liveness.test.ts intercom/broker/compatibility.test.ts intercom/broker/compatibility.integration.test.ts intercom/broker/extension.test.ts intercom/broker/framing.test.ts intercom/broker/paths.test.ts intercom/broker/runtime-claim.test.ts intercom/broker/spawn.test.ts",
+    "check:load": "pi -e ./index.ts --list-models",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "tsx": "^4.20.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ],
+    "skills": [
+      "./intercom/skills"
+    ]
+  },
+  "devDependencies": {
+    "@types/node": "^26.2.0",
+    "typescript": "^7.0.2"
+  }
+}

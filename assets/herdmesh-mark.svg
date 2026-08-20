@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 180" role="img" aria-labelledby="title desc">
+  <title id="title">Herdmesh</title>
+  <desc id="desc">Connected agent nodes forming an H beside the Herdmesh wordmark</desc>
+  <style>.ink{fill:#0F172A}@media(prefers-color-scheme:dark){.ink{fill:#F8FAFC}}</style>
+  <defs>
+    <linearGradient id="mesh" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#8B5CF6"/>
+      <stop offset="1" stop-color="#22D3EE"/>
+    </linearGradient>
+  </defs>
+  <g fill="none" stroke="url(#mesh)" stroke-width="10" stroke-linecap="round">
+    <path d="M45 38v104M135 38v104M45 90h90"/>
+    <path d="M45 38l45 52 45-52M45 142l45-52 45 52" opacity=".42" stroke-width="4"/>
+  </g>
+  <g class="ink">
+    <circle cx="45" cy="38" r="14"/><circle cx="135" cy="38" r="14"/>
+    <circle cx="45" cy="142" r="14"/><circle cx="135" cy="142" r="14"/>
+    <circle cx="90" cy="90" r="16" fill="#8B5CF6"/>
+  </g>
+  <text class="ink" x="175" y="108" font-family="ui-sans-serif, system-ui, sans-serif" font-size="64" font-weight="750" letter-spacing="-2">herdmesh</text>
+  <text x="178" y="140" fill="#64748B" font-family="ui-monospace, monospace" font-size="16" letter-spacing="2">VISIBLE PI SUBAGENTS</text>
+</svg>

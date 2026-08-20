@@ -1,0 +1,119 @@
+<p align="center">
+  <img src="assets/herdmesh-mark.svg" alt="Herdmesh" width="560">
+</p>
+
+<p align="center"><strong>Orchestrate the herd. Keep the context.</strong></p>
+
+<p align="center">
+  Visible, lifecycle-safe Pi subagents powered by Herdr.
+</p>
+
+---
+
+Herdmesh is a [Pi](https://pi.dev) extension that runs delegated work in visible Herdr panes. Workers get isolated context, the parent gets compact results, and no hidden process is left behind.
+
+## Principles
+
+- **Ephemeral first** — every worker closes after reporting by default. Persistence must be explicitly requested with `persistent: true`.
+- **Visible execution** — each worker runs in its own Herdr tab or split.
+- **Owned lifecycle** — only the spawning Pi process monitors and closes a worker.
+- **Compact handoffs** — automatic completions use a ≤1200-character summary while full reports remain available in structured details and `herd_result`.
+- **Correlated operations** — asynchronous spawn, idle-send, and resume work carries a stable operation ID through completion.
+- **Recoverable state** — monitoring resumes after reloads from an atomic project registry.
+
+## Requirements
+
+- Pi coding agent
+- Herdr 0.8+
+- Node.js 20+
+
+## Install
+
+From a local checkout:
+
+```bash
+pi install /absolute/path/to/pi-herdmesh
+```
+
+Or try it without installing:
+
+```bash
+pi -e ./index.ts
+```
+
+Git and npm installation can use Pi's standard package sources once the repository or package is published.
+
+## Tools
+
+| Tool | Purpose |
+| --- | --- |
+| `herd_spawn` | Start an asynchronous ephemeral worker |
+| `herd_send` | Send without waiting |
+| `herd_ask` | Ask an idle worker and wait for its turn |
+| `herd_wait` | Wait for a terminal result without interrupting |
+| `herd_result` | Read a persisted terminal result without changing delivery |
+| `herd_peek` | Read-only managed/live state, timing, persisted result, and output tail |
+| `herd_list` | Reconcile managed and live state |
+| `herd_resume` | Give a persistent or blocked worker more work |
+| `herd_interrupt` | Interrupt the active turn |
+| `herd_close` | Exit, close, and unregister a worker |
+
+Herdmesh also bundles the protocol-compatible pi-intercom 0.10.1 extension for direct local session messaging (`intercom`, `/intercom`, and Alt+M). Its broker, client, UI, config, extension channel API, and skill are vendored under [`intercom/`](intercom/README.md); existing `~/.pi/agent/intercom` configuration and broker protocol remain compatible. Internal callers that do not load the interactive extension may use `intercom/transient.ts` for a short-lived send or roster lookup.
+
+Examples:
+
+```json
+{ "target": "worker-name", "lines": 20 }
+```
+
+Use `herd_wait` with `operationId` and an optional `timeoutMs` when completion is required; use `herd_result` for stored output and `herd_peek` for live diagnostics. Automatic completion messages are compact, while expanded details and `herd_result` retain the full report.
+
+To retain a worker, the caller must explicitly pass:
+
+```json
+{ "persistent": true }
+```
+
+## Agent profiles
+
+Profiles must be project-local Markdown files in one of these directories:
+
+```text
+.pi/agents/<name>.md
+.agents/agents/<name>.md
+```
+
+Herdmesh searches upward from the worker directory and uses the nearest profile root. Both directories may coexist; `.pi/agents` wins when both define the same name. Profiles outside these directories are not loaded.
+
+```markdown
+---
+model: provider/model
+thinking: low
+---
+You are a focused code reviewer. Return only actionable findings.
+```
+
+`model` and `thinking` are optional. The Markdown body becomes the worker role prompt. Profile files are limited to 16 KB to keep worker context lean.
+
+Runtime state is stored in `.pi/runtime/herdr-agents.json` and should not be committed.
+
+## Development
+
+```bash
+npm install
+npm test
+npm run typecheck
+npm run check:load
+```
+
+`npm test` includes a model-free lifecycle harness covering completion, blocking, interruption, close races, recovery, startup failure, and ephemeral cleanup.
+
+Contributions are welcome—see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Security
+
+Pi extensions execute with the user's permissions. Review the source before installation and report vulnerabilities as described in [SECURITY.md](SECURITY.md).
+
+## License
+
+[MIT](LICENSE)

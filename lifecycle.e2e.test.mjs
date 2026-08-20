@@ -1,0 +1,387 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { createHerdmeshExtension, formatCompletionMessage } from "./herdmesh.ts";
+import { createOperation } from "./lifecycle.ts";
+import { readRegistry, writeRegistry } from "./registry.ts";
+import { readResults, commitResult } from "./result-store.ts";
+
+class FakeHerdr {
+  constructor() {
+    this.calls = [];
+    this.live = new Map([["parent", { agent: "parent", name: "parent", pane_id: "parent-pane", agent_status: "idle" }]]);
+    this.output = new Map();
+    this.pending = new Map();
+    this.closedPanes = [];
+    this.nextPane = 1;
+    this.failStart = false;
+  }
+
+  async run(args, options = {}) {
+    this.calls.push({ args: [...args], options });
+    if (args[0] === "tab" && args[1] === "create") {
+      const paneId = `worker-pane-${this.nextPane++}`;
+      const tabId = `worker-tab-${this.nextPane}`;
+      return { tab: { tab_id: tabId }, root_pane: { pane_id: paneId } };
+    }
+    if (args[0] === "pane" && args[1] === "split") {
+      return { pane_id: `worker-pane-${this.nextPane++}` };
+    }
+    if (args[0] === "agent" && args[1] === "start") {
+      if (this.failStart) throw new Error("fake start failure");
+      const name = args[2];
+      const paneId = args[args.indexOf("--pane") + 1];
+      this.live.set(name, { agent: name, name, pane_id: paneId, agent_status: "working" });
+      return { ok: true };
+    }
+    if (args[0] === "agent" && args[1] === "list") return { agents: [...this.live.values()] };
+    if (args[0] === "agent" && args[1] === "read") return this.output.get(args[2]) ?? "";
+    if (args[0] === "agent" && args[1] === "wait") return { ok: true };
+    if (args[0] === "agent" && args[1] === "send-keys") return { ok: true };
+    if (args[0] === "pane" && args[1] === "close") {
+      this.closedPanes.push(args[2]);
+      for (const [name, agent] of this.live) if (agent.pane_id === args[2]) this.live.delete(name);
+      return { ok: true };
+    }
+    if (args[0] === "agent" && args[1] === "prompt") {
+      const name = args[2];
+      // Exercise closeChild's fast fallback without sleeping through its production grace period.
+      if (args[3] === "/exit") throw new Error("fake exit unavailable");
+      if (!args.includes("--wait")) return { ok: true };
+      return new Promise((resolve, reject) => {
+        const entry = { resolve, reject, signal: options.signal };
+        this.pending.set(name, entry);
+        if (options.signal) {
+          if (options.signal.aborted) {
+            this.pending.delete(name);
+            reject(new Error("Operation aborted"));
+          } else options.signal.addEventListener("abort", () => {
+            if (this.pending.get(name) !== entry) return;
+            this.pending.delete(name);
+            reject(new Error("Operation aborted"));
+          }, { once: true });
+        }
+      });
+    }
+    return { ok: true };
+  }
+
+  complete(name, state, raw) {
+    const agent = this.live.get(name);
+    if (agent) agent.agent_status = state;
+    this.output.set(name, raw);
+    const pending = this.pending.get(name);
+    if (pending) {
+      this.pending.delete(name);
+      pending.resolve({ ok: true });
+    }
+  }
+}
+
+class MockExtensionAPI {
+  constructor() {
+    this.tools = new Map();
+    this.handlers = new Map();
+    this.messages = [];
+    this.renderers = new Map();
+  }
+  registerTool(tool) { this.tools.set(tool.name, tool); }
+  on(event, handler) { this.handlers.set(event, handler); }
+  sendMessage(message, options) { this.messages.push({ message, options }); }
+  registerMessageRenderer(type, renderer) { this.renderers.set(type, renderer); }
+  async emit(event, payload = {}, ctx = {}) {
+    const handler = this.handlers.get(event);
+    return handler?.(payload, ctx);
+  }
+}
+
+async function waitFor(predicate, timeoutMs = 2_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) throw new Error("Timed out waiting for lifecycle settlement");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+async function withHarness(fn) {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "pi-herdmesh-e2e-"));
+  const savedEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith("HERDR_")));
+  for (const key of Object.keys(process.env)) if (key.startsWith("HERDR_")) delete process.env[key];
+  process.env.HERDR_PANE_ID = "parent-pane";
+  process.env.HERDR_WORKSPACE_ID = "workspace-1";
+  const herdr = new FakeHerdr();
+  const pi = new MockExtensionAPI();
+  createHerdmeshExtension({ runner: herdr.run.bind(herdr) })(pi);
+  const ctx = { cwd };
+  await pi.emit("session_start", {}, ctx);
+  const execute = (name, params, signal = new AbortController().signal) =>
+    pi.tools.get(name).execute("test-call", params, signal, undefined, ctx);
+  try {
+    return await fn({ cwd, herdr, pi, ctx, execute });
+  } finally {
+    for (const key of Object.keys(process.env)) if (key.startsWith("HERDR_")) delete process.env[key];
+    Object.assign(process.env, savedEnv);
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+}
+
+function spawnedName(result) { return result.details.agent.name; }
+function completionRaw(files = ["worker.ts"]) {
+  return JSON.stringify({ outcome: "completed", files, checks: ["fake test"], risks: [] });
+}
+
+ test("ephemeral spawn completion notifies and cleans registry", async () => withHarness(async ({ cwd, herdr, pi, execute }) => {
+  const result = await execute("herd_spawn", { task: "ephemeral task" });
+  const name = spawnedName(result);
+  herdr.complete(name, "idle", completionRaw());
+  await waitFor(() => readRegistry(cwd).length === 0);
+  assert.equal(pi.messages.length, 1);
+  assert.equal(pi.messages[0].message.customType, "herdmesh_complete");
+  assert.equal(pi.messages[0].message.details.report.outcome, "completed");
+  assert.ok(herdr.closedPanes.includes(result.details.agent.paneId));
+}));
+
+ test("persistent spawn completion retains terminal operation details", async () => withHarness(async ({ cwd, herdr, pi, execute }) => {
+  const result = await execute("herd_spawn", { task: "persistent task", persistent: true });
+  const name = spawnedName(result);
+  const operationId = result.details.operation.operationId;
+  herdr.complete(name, "idle", completionRaw(["persistent.ts"]));
+  await waitFor(() => readRegistry(cwd)[0]?.activeOperation?.status === "completed");
+  const agent = readRegistry(cwd)[0];
+  assert.equal(agent.state, "idle");
+  assert.equal(agent.activeOperation.operationId, operationId);
+  assert.equal(pi.messages[0].message.customType, "herdmesh_complete");
+  assert.equal(pi.messages[0].message.details.operation.operationId, operationId);
+  assert.deepEqual(pi.messages[0].message.details.report.files, ["persistent.ts"]);
+}));
+
+ test("blocked completion has a distinct blocked notification", async () => withHarness(async ({ cwd, herdr, pi, execute }) => {
+  const result = await execute("herd_spawn", { task: "blocked task", persistent: true });
+  const name = spawnedName(result);
+  herdr.complete(name, "blocked", "outcome: blocked\nfiles:\n- blocker.md\nchecks: none\nrisks: input needed");
+  await waitFor(() => readRegistry(cwd)[0]?.activeOperation?.status === "blocked");
+  assert.equal(readRegistry(cwd)[0].state, "blocked");
+  assert.equal(pi.messages.length, 1);
+  assert.equal(pi.messages[0].message.customType, "herdmesh_blocked");
+  assert.equal(pi.messages[0].message.details.report.outcome, "blocked");
+}));
+
+ test("interrupt notifies as interrupted, not completed", async () => withHarness(async ({ herdr, pi, execute }) => {
+  const result = await execute("herd_spawn", { task: "interrupt task", persistent: true });
+  const name = spawnedName(result);
+  await execute("herd_interrupt", { target: name });
+  assert.equal(pi.messages.length, 1);
+  assert.equal(pi.messages[0].message.customType, "herdmesh_interrupted");
+  assert.equal(pi.messages[0].message.details.operation.status, "interrupted");
+  assert.notEqual(pi.messages[0].message.customType, "herdmesh_complete");
+  assert.equal(herdr.pending.size, 0);
+}));
+
+ test("close during a pending prompt suppresses a later success notification", async () => withHarness(async ({ cwd, herdr, pi, execute }) => {
+  const result = await execute("herd_spawn", { task: "close pending", persistent: true });
+  const name = spawnedName(result);
+  await execute("herd_close", { target: name });
+  await waitFor(() => readRegistry(cwd).length === 0);
+  herdr.complete(name, "idle", completionRaw());
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(pi.messages.length, 0);
+  assert.equal(herdr.pending.size, 0);
+}));
+
+ test("session_start recovers a managed worker and reports completion", async () => withHarness(async ({ cwd, pi, herdr }) => {
+  const operation = createOperation("spawn", "recovered task");
+  const item = {
+    id: "recovered-id", name: "recovered-worker", role: "worker", paneId: "recovered-pane",
+    parentPaneId: "parent-pane", cwd, task: "recovered task", state: "working", persistent: true,
+    createdAt: new Date().toISOString(), activeOperation: operation,
+  };
+  writeRegistry(cwd, [item]);
+  herdr.live.set(item.name, { agent: item.name, name: item.name, pane_id: item.paneId, agent_status: "idle" });
+  herdr.output.set(item.name, completionRaw(["recovered.ts"]));
+  await pi.emit("session_start", {}, { cwd });
+  await waitFor(() => pi.messages.length === 1);
+  assert.equal(pi.messages[0].message.customType, "herdmesh_complete");
+  assert.equal(readRegistry(cwd)[0].activeOperation.operationId, operation.operationId);
+  assert.equal(readRegistry(cwd)[0].state, "idle");
+}));
+
+ test("session_start assigns a synthetic operation to legacy active workers", async () => withHarness(async ({ cwd, pi, herdr }) => {
+  const item = {
+    id: "legacy-id", name: "legacy-worker", role: "worker", paneId: "legacy-pane",
+    parentPaneId: "parent-pane", cwd, task: "legacy task", state: "working", persistent: true,
+    createdAt: new Date().toISOString(),
+  };
+  writeRegistry(cwd, [item]);
+  herdr.live.set(item.name, { agent: item.name, name: item.name, pane_id: item.paneId, agent_status: "idle" });
+  herdr.output.set(item.name, completionRaw(["legacy.ts"]));
+  await pi.emit("session_start", {}, { cwd });
+  await waitFor(() => pi.messages.length === 1);
+  const recovered = readRegistry(cwd)[0];
+  assert.match(recovered.activeOperation.operationId, /^[0-9a-f-]{36}$/i);
+  assert.equal(recovered.activeOperation.status, "completed");
+  assert.equal(pi.messages[0].message.details.operation.operationId, recovered.activeOperation.operationId);
+}));
+
+ test("startup failure closes the newly created pane", async () => withHarness(async ({ cwd, herdr, pi, execute }) => {
+  herdr.failStart = true;
+  await assert.rejects(() => execute("herd_spawn", { task: "startup failure" }), /fake start failure/);
+  assert.equal(readRegistry(cwd).length, 0);
+  assert.equal(herdr.closedPanes.length, 1);
+  assert.ok(herdr.calls.some(({ args }) => args[0] === "pane" && args[1] === "close"));
+  assert.equal(pi.messages.length, 0);
+}));
+
+ test("herd_send to a working worker preserves its active operation", async () => withHarness(async ({ cwd, herdr, pi, execute }) => {
+  const result = await execute("herd_spawn", { task: "send steering", persistent: true });
+  const name = spawnedName(result);
+  const originalId = result.details.operation.operationId;
+  const sent = await execute("herd_send", { target: name, message: "steer without replacing turn" });
+  assert.equal(sent.details.operation, undefined);
+  assert.equal(readRegistry(cwd)[0].activeOperation.operationId, originalId);
+  assert.equal(readRegistry(cwd)[0].activeOperation.status, "active");
+  herdr.complete(name, "idle", completionRaw());
+  await waitFor(() => pi.messages.length === 1);
+  assert.equal(pi.messages[0].message.details.operation.operationId, originalId);
+  assert.equal(readRegistry(cwd)[0].activeOperation.operationId, originalId);
+}));
+
+test("herd_result requires an explicit query", async () => withHarness(async ({ execute }) => {
+  await assert.rejects(() => execute("herd_result", {}), /operationId or target/);
+}));
+
+test("herd_wait suppresses follow-up and returns stored result", async () => withHarness(async ({ herdr, pi, execute }) => {
+  const spawned = await execute("herd_spawn", { task: "wait suppression", persistent: true });
+  const waiting = execute("herd_wait", { target: spawnedName(spawned), timeoutMs: 2_000 });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  herdr.complete(spawnedName(spawned), "idle", completionRaw());
+  const waited = await waiting;
+  assert.equal(waited.details.operation.operationId, spawned.details.operation.operationId);
+  assert.equal(pi.messages.length, 0);
+}));
+
+test("herd_result survives ephemeral cleanup", async () => withHarness(async ({ cwd, herdr, execute }) => {
+  const spawned = await execute("herd_spawn", { task: "result cleanup" });
+  herdr.complete(spawnedName(spawned), "idle", completionRaw());
+  await waitFor(() => readResults(cwd).length === 1);
+  assert.equal(readRegistry(cwd).length, 0);
+  const result = await execute("herd_result", { operationId: spawned.details.operation.operationId });
+  assert.equal(result.details.action, "result");
+}));
+
+test("herd_peek reads live state and output tail without registry mutation", async () => withHarness(async ({ cwd, herdr, execute }) => {
+  const spawned = await execute("herd_spawn", { task: "peek live", persistent: true });
+  const before = JSON.stringify(readRegistry(cwd));
+  herdr.output.set(spawnedName(spawned), "live output\\nsecond line");
+  const peek = await execute("herd_peek", { target: spawnedName(spawned), lines: 2 });
+  const body = JSON.parse(peek.content[0].text);
+  assert.equal(body.live.name, spawnedName(spawned));
+  assert.match(body.tail, /second line/);
+  assert.equal(JSON.stringify(readRegistry(cwd)), before);
+}));
+
+test("herd_peek returns result-only data after ephemeral cleanup", async () => withHarness(async ({ cwd, herdr, execute }) => {
+  const spawned = await execute("herd_spawn", { task: "peek result only" });
+  const operationId = spawned.details.operation.operationId;
+  herdr.complete(spawnedName(spawned), "idle", completionRaw());
+  await waitFor(() => readResults(cwd).length === 1 && readRegistry(cwd).length === 0);
+  const peek = await execute("herd_peek", { target: operationId });
+  const body = JSON.parse(peek.content[0].text);
+  assert.equal(body.live, undefined);
+  assert.equal(body.result.operationId, operationId);
+  assert.equal(body.tail, undefined);
+}));
+
+test("wait timeout leaves worker active", async () => withHarness(async ({ execute }) => {
+  const spawned = await execute("herd_spawn", { task: "wait timeout", persistent: true });
+  await assert.rejects(() => execute("herd_wait", { target: spawnedName(spawned), timeoutMs: 100 }), /timed out/);
+  assert.equal(readRegistry(spawned.details.agent.cwd)[0].activeOperation.status, "active");
+}));
+
+test("worker timeout persists failure and cleans an ephemeral worker", async () => withHarness(async ({ cwd, herdr, execute }) => {
+  const spawned = await execute("herd_spawn", { task: "worker timeout", timeoutMs: 1_000 });
+  await new Promise((resolve) => setTimeout(resolve, 1_050));
+  herdr.complete(spawnedName(spawned), "idle", completionRaw());
+  await waitFor(() => readResults(cwd)[0]?.outcome === "failed" && readRegistry(cwd).length === 0);
+  assert.equal(readResults(cwd)[0].report.raw, "Worker operation timeout");
+  assert.ok(herdr.closedPanes.includes(spawned.details.agent.paneId));
+}));
+
+test("interrupt persists an interrupted result", async () => withHarness(async ({ cwd, execute }) => {
+  const spawned = await execute("herd_spawn", { task: "interrupt result", persistent: true });
+  await execute("herd_interrupt", { target: spawnedName(spawned) });
+  assert.equal(readResults(cwd)[0].outcome, "interrupted");
+}));
+
+test("reload flushes owned pending result once", async () => withHarness(async ({ cwd, pi }) => {
+  const operation = { ...createOperation("spawn", "reload"), status: "completed", completedAt: new Date().toISOString() };
+  const report = { outcome: "completed", files: [], checks: [], risks: [], raw: "reload" };
+  commitResult(cwd, { operationId: operation.operationId, agentId: "a", agentName: "worker", paneId: "p", parentPaneId: "parent-pane", operation, outcome: "completed", report });
+  await pi.emit("session_start", {}, { cwd });
+  await waitFor(() => pi.messages.length === 1);
+  await pi.emit("session_start", {}, { cwd });
+  assert.equal(pi.messages.length, 1);
+}));
+
+test("alternate cwd keeps parent-owned registry and result store", async () => withHarness(async ({ cwd, herdr, execute }) => {
+  const workerCwd = path.join(cwd, "worker");
+  fs.mkdirSync(workerCwd);
+  const spawned = await execute("herd_spawn", { task: "alternate cwd", cwd: workerCwd, persistent: true });
+  herdr.complete(spawnedName(spawned), "idle", completionRaw());
+  await waitFor(() => readRegistry(cwd)[0]?.activeOperation?.status === "completed");
+  assert.equal(readRegistry(workerCwd).length, 0);
+  const waited = await execute("herd_wait", { target: spawnedName(spawned) });
+  assert.equal(waited.details.operation.operationId, spawned.details.operation.operationId);
+  const result = await execute("herd_result", { operationId: spawned.details.operation.operationId });
+  assert.match(result.content[0].text, new RegExp(spawned.details.operation.operationId));
+  await execute("herd_close", { target: spawnedName(spawned) });
+  assert.equal(readRegistry(cwd).length, 0);
+}));
+
+test("notification failure leaves pending and reload retries with agent snapshot", async () => withHarness(async ({ cwd, herdr, pi, execute }) => {
+  const spawned = await execute("herd_spawn", { task: "notification retry", persistent: true });
+  const original = pi.sendMessage.bind(pi);
+  pi.sendMessage = () => { throw new Error("send failed"); };
+  herdr.complete(spawnedName(spawned), "idle", completionRaw());
+  await waitFor(() => readResults(cwd)[0]?.delivery === "pending");
+  pi.sendMessage = original;
+  await pi.emit("session_start", {}, { cwd });
+  await waitFor(() => pi.messages.length === 1);
+  const stored = readResults(cwd)[0];
+  assert.equal(pi.messages[0].message.content, formatCompletionMessage(stored.agentName, stored.outcome, stored.operation, stored.report));
+  await pi.emit("session_start", {}, { cwd });
+  assert.equal(pi.messages.length, 1);
+}));
+
+test("completion formatter is compact and bounded", () => {
+  const report = { outcome: "failed", raw: `Summary line\n${"RAW_SENTINEL ".repeat(600)}`, files: ["a".repeat(300), "b", "c", "d"], checks: ["check"], risks: ["risk"] };
+  const content = formatCompletionMessage("worker", "failed", { kind: "spawn", operationId: "123456789abcdef" }, report);
+  assert.ok(content.length <= 1200);
+  assert.match(content, /worker=worker status=failed kind=spawn opId=12345678/);
+  assert.match(content, /Summary: Summary line/);
+  assert.equal(content.match(/Files:/g)?.length, 3);
+  assert.ok(!content.includes("RAW_SENTINEL"));
+  assert.ok(content.includes("a".repeat(157)));
+});
+
+test("tool descriptions and prompt guideline stay within context budget", async () => withHarness(async ({ pi }) => {
+  const tools = [...pi.tools.values()].filter((tool) => tool.name.startsWith("herd_"));
+  assert.equal(tools.length, 10);
+  assert.ok(tools.every((tool) => typeof tool.description === "string" && tool.description.length > 0));
+  assert.ok(tools.reduce((sum, tool) => sum + tool.description.length, 0) <= 1000);
+  const guided = tools.filter((tool) => tool.promptGuidelines);
+  assert.equal(guided.length, 1);
+  assert.deepEqual(guided[0].promptGuidelines, ["Use herd_wait to block for completion, herd_result for stored output, herd_peek for live diagnostics, and herd_send only to steer active work."]);
+}));
+
+test("long completion stays compact while herd_result retains raw", async () => withHarness(async ({ cwd, herdr, pi, execute }) => {
+  const spawned = await execute("herd_spawn", { task: "long report", persistent: true });
+  const raw = `first line\n${"RAW_SENTINEL ".repeat(600)}`;
+  herdr.complete(spawnedName(spawned), "idle", raw);
+  await waitFor(() => pi.messages.length === 1);
+  assert.ok(pi.messages[0].message.content.length <= 1200);
+  assert.ok(!pi.messages[0].message.content.includes("RAW_SENTINEL"));
+  const stored = await execute("herd_result", { operationId: spawned.details.operation.operationId });
+  assert.equal(JSON.parse(stored.content[0].text).report.raw.trimEnd(), raw.trimEnd());
+}));
