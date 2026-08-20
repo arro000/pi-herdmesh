@@ -1,0 +1,685 @@
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { Type } from "typebox";
+import { getMarkdownTheme, type ExtensionAPI, type Theme } from "@earendil-works/pi-coding-agent";
+import { Container, Markdown, Text } from "@earendil-works/pi-tui";
+import { herdr, resultValue, type HerdrOptions } from "./herdr.js";
+import { loadProfile, profileNames } from "./profiles.js";
+import { readRegistry, updateRegistry } from "./registry.js";
+import { correlatesOperation, createOperation, operationLabel, parseCompletionReport, terminalOperation, type AgentOperation, type CompletionOutcome, type CompletionReport } from "./lifecycle.js";
+import { commitResult, findResult, readResults, transitionDelivery, type CompletionResult } from "./result-store.js";
+import type { AgentState, ManagedAgent } from "./types.js";
+
+const AgentId = Type.String({ minLength: 1, maxLength: 128, description: "Herdr agent name or pane id" });
+const DAY_MS = 86_400_000;
+const COMPLETION_LINES = 40;
+const MAX_COMPLETION_MESSAGE_CHARS = 1_200;
+const MAX_INPUT_CHARS = 32_000;
+
+/** Compact model-visible completion handoff; the full report remains in details/result-store. */
+export function formatCompletionMessage(agentName: string, status: CompletionOutcome, operation: AgentOperation | undefined, report: CompletionReport): string {
+  const shortOp = operation?.operationId.slice(0, 8) ?? "none";
+  const header = `[herdmesh] worker=${agentName} status=${status} kind=${operation?.kind ?? "unknown"} opId=${shortOp}`;
+  const firstLine = report.raw.split(/\r?\n/u).find((line) => line.trim())?.trim() || "(no report)";
+  const clip = (value: string, max: number) => value.length > max ? `${value.slice(0, max - 3)}...` : value;
+  const items = (label: string, values: string[]) => values.slice(0, 3).map((value) => `${label}: ${clip(value, 160)}`).join("\n");
+  let content = [header, `Summary: ${clip(firstLine, 240)}`, items("Files", report.files), items("Checks", report.checks), items("Risks", report.risks)].filter(Boolean).join("\n");
+  if (content.length > MAX_COMPLETION_MESSAGE_CHARS) content = `${content.slice(0, MAX_COMPLETION_MESSAGE_CHARS - 3)}...`;
+  return content;
+}
+
+interface ToolDetails {
+  action: string;
+  agent?: ManagedAgent;
+  agents?: ManagedAgent[];
+  profiles?: string[];
+  operation?: AgentOperation;
+  report?: CompletionReport;
+  message?: string;
+  live?: unknown;
+}
+
+export type HerdrRunner = (args: string[], options?: HerdrOptions) => Promise<unknown>;
+
+export interface HerdmeshOptions {
+  /** Herdr command runner; production defaults to the real CLI runner. */
+  runner?: HerdrRunner;
+}
+
+interface LiveAgent {
+  agent?: string;
+  name?: string;
+  agent_status?: string;
+  pane_id?: string;
+  tab_id?: string;
+  workspace_id?: string;
+  state_change_seq?: number;
+}
+
+const textResult = (value: unknown, details: ToolDetails = { action: "result" }) => ({
+  content: [{ type: "text" as const, text: typeof value === "string" ? value : JSON.stringify(value, null, 2) }],
+  details,
+});
+
+const slug = (value: string, max = 32) =>
+  value.toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, max) || "task";
+
+function normalizeState(value?: string): AgentState {
+  return (["idle", "working", "blocked", "done", "unknown"] as const).includes(value as any)
+    ? (value as AgentState)
+    : "unknown";
+}
+
+const matchesLive = (entry: LiveAgent, target: string) =>
+  entry.name === target || entry.agent === target || entry.pane_id === target;
+
+const managedState = (value: string | undefined, persistent: boolean): AgentState => {
+  const state = normalizeState(value);
+  return persistent && state === "done" ? "idle" : state;
+};
+
+async function liveAgents(runner: HerdrRunner, signal?: AbortSignal): Promise<LiveAgent[]> {
+  const value = resultValue<any>(await runner(["agent", "list"], { signal, timeoutMs: 15_000 }));
+  return Array.isArray(value?.agents) ? value.agents : Array.isArray(value) ? value : [];
+}
+
+async function readAgent(runner: HerdrRunner, target: string, afterText?: string, lines = 20): Promise<string> {
+  const value = resultValue(await runner([
+    "agent", "read", target, "--source", "detection", "--lines", String(Math.min(100, Math.max(1, lines))),
+  ], { timeoutMs: 15_000 }));
+  let raw = typeof value === "string" ? value : JSON.stringify(value, null, 2);
+  if (afterText) {
+    const marker = raw.lastIndexOf(afterText);
+    if (marker >= 0) raw = raw.slice(marker + afterText.length);
+  }
+  const outputLines = raw.split("\n");
+  const border = outputLines.findIndex((line) => /^─{20,}$/u.test(line.trim()));
+  const report = (border >= 0 ? outputLines.slice(0, border) : outputLines).slice(-Math.min(100, Math.max(1, lines))).join("\n").trim();
+  return report;
+}
+
+async function closeChild(runner: HerdrRunner, name: string, paneId: string): Promise<void> {
+  try {
+    await runner(["agent", "prompt", name, "/exit"], { timeoutMs: 5_000 });
+    await new Promise((resolve) => setTimeout(resolve, 750));
+  } catch {
+    try { await runner(["agent", "send-keys", name, "ctrl+c"], { timeoutMs: 5_000 }); } catch { /* already gone */ }
+  }
+  try { await runner(["pane", "close", paneId], { timeoutMs: 10_000 }); } catch { /* already closed */ }
+}
+
+function renderCall(action: string, target: string | undefined, theme: Theme, meta?: string): Text {
+  let output = theme.fg("toolTitle", theme.bold("herd")) + theme.fg("dim", " › ") + theme.fg("muted", action);
+  if (target) output += ` ${theme.fg("accent", target)}`;
+  if (meta) output += `\n${theme.fg("dim", `  ${meta}`)}`;
+  return new Text(output, 0, 0);
+}
+
+function stateMark(state: AgentState, theme: Theme): string {
+  switch (state) {
+    case "done": return theme.fg("success", "✓");
+    case "idle": return theme.fg("success", "○");
+    case "working": return theme.fg("warning", "◆");
+    case "starting": return theme.fg("warning", "◌");
+    case "blocked": return theme.fg("warning", "!");
+    case "closing": return theme.fg("muted", "◇");
+    case "failed": return theme.fg("error", "×");
+    case "interrupted": return theme.fg("warning", "Ⅱ");
+    default: return theme.fg("dim", "?");
+  }
+}
+
+function renderResult(result: any, options: { expanded: boolean; isPartial?: boolean }, theme: Theme): Text | Container {
+  const details = result.details as ToolDetails | undefined;
+  if (options.isPartial) {
+    const raw = String(result.content?.[0]?.text ?? "Working").replace(/…/g, "");
+    return new Text(`${theme.fg("warning", "◌")} ${theme.fg("muted", raw)}`, 0, 0);
+  }
+  if (details?.agents) {
+    const profiles = details.profiles ?? [];
+    if (details.agents.length === 0) {
+      const suffix = profiles.length > 0 && options.expanded ? `\n${theme.fg("dim", `profiles  ${profiles.join(" · ")}`)}` : "";
+      return new Text(`${theme.fg("dim", "○")} ${theme.fg("muted", "No managed agents")}${suffix}`, 0, 0);
+    }
+    let output = theme.fg("muted", `${details.agents.length} managed agent${details.agents.length === 1 ? "" : "s"}`);
+    for (const agent of details.agents) {
+      const mode = agent.persistent ? "persistent" : "ephemeral";
+      output += `\n${stateMark(agent.state, theme)} ${theme.fg("accent", agent.name)} ${theme.fg("muted", agent.state)} ${theme.fg("dim", `· ${mode}`)}`;
+      if (options.expanded) output += `\n  ${theme.fg("dim", `${agent.role} · ${agent.paneId}`)}`;
+    }
+    if (options.expanded && profiles.length > 0) output += `\n${theme.fg("dim", `profiles  ${profiles.join(" · ")}`)}`;
+    return new Text(output, 0, 0);
+  }
+  const agent = details?.agent;
+  const state = agent?.state ?? (details?.action === "close" ? "done" : "idle");
+  const label = agent?.name ?? details?.action ?? "done";
+  let output = `${stateMark(state, theme)} ${theme.fg("accent", label)}`;
+  if (agent) output += ` ${theme.fg("muted", agent.state)} ${theme.fg("dim", `· ${agent.persistent ? "persistent" : "ephemeral"}`)}`;
+  const operation = details?.operation ?? agent?.activeOperation;
+  if (operation) output += ` ${theme.fg("dim", `· ${operationLabel(operation)}`)}`;
+  if (details?.message) {
+    const message = details.message.length > 160 ? `${details.message.slice(0, 157)}...` : details.message;
+    output += `\n${theme.fg("dim", `  ${message}`)}`;
+  }
+  if (!options.expanded || !details?.report) return new Text(output, 0, 0);
+  const container = new Container();
+  container.addChild(new Text(output, 0, 0));
+  container.addChild(new Markdown(details.report.raw, 0, 0, getMarkdownTheme()));
+  return container;
+}
+
+export function createHerdmeshExtension(
+  optionsOrRunner: HerdmeshOptions | HerdrRunner = {},
+): (pi: ExtensionAPI) => void {
+  const options = typeof optionsOrRunner === "function" ? {} : optionsOrRunner;
+  const runner: HerdrRunner = typeof optionsOrRunner === "function" ? optionsOrRunner : options.runner ?? herdr;
+  return (pi: ExtensionAPI): void => {
+  const monitors = new Map<string, AbortController>();
+  const waiters = new Map<string, number>();
+  let runtimeActive = false;
+
+  const ownerCwd = (agent: Pick<ManagedAgent, "cwd" | "registryCwd">): string => agent.registryCwd ?? agent.cwd;
+
+  const patchAgent = (cwd: string, id: string, patch: Partial<ManagedAgent>): ManagedAgent | undefined => {
+    let updated: ManagedAgent | undefined;
+    updateRegistry(cwd, (agents) => agents.map((entry) => {
+      if (entry.id !== id) return entry;
+      updated = { ...entry, ...patch, updatedAt: new Date().toISOString() };
+      return updated;
+    }));
+    return updated;
+  };
+
+  const applyInlineState = async (cwd: string, agent: ManagedAgent | undefined, state: AgentState) => {
+    if (!agent) return;
+    if (!agent.persistent && (state === "idle" || state === "done")) {
+      await closeChild(runner, agent.name, agent.paneId);
+      updateRegistry(cwd, (agents) => agents.filter((entry) => entry.id !== agent.id));
+      return;
+    }
+    patchAgent(cwd, agent.id, { state });
+  };
+
+  const cleanupEphemeral = async (agent: ManagedAgent) => {
+    if (agent.persistent) return;
+    await closeChild(runner, agent.name, agent.paneId);
+    updateRegistry(ownerCwd(agent), (agents) => agents.filter((entry) => entry.id !== agent.id));
+  };
+
+  const operationMatches = (current: ManagedAgent | undefined, operation?: AgentOperation): boolean =>
+    correlatesOperation(current?.id, current?.state, current?.activeOperation?.operationId, operation?.operationId);
+
+  // Read the registry immediately before sendMessage. This guard only covers
+  // the handoff to Pi; it cannot retract a message once sendMessage accepts it.
+  const commitTerminal = (agent: ManagedAgent, outcome: CompletionOutcome, report: CompletionReport): CompletionResult | undefined => {
+    const operation = agent.activeOperation;
+    if (!operation || operation.status === "active") return undefined;
+    const suppressed = [operation.operationId, agent.id, agent.name, agent.paneId].some((key) => waiters.has(key));
+    const result = commitResult(ownerCwd(agent), { operationId: operation.operationId, agentId: agent.id, agentName: agent.name, paneId: agent.paneId, operation, outcome, report, parentPaneId: agent.parentPaneId, parentAgent: agent.parentAgent, persistent: agent.persistent, delivery: suppressed ? "wait-suppressed" : "pending" });
+    if (!suppressed && notifyParent(outcome, agent, report)) transitionDelivery(ownerCwd(agent), operation.operationId, "pending", "notified");
+    return result;
+  };
+
+  const notifyParent = (type: CompletionOutcome, agent: ManagedAgent, report: CompletionReport): boolean => {
+    if (!runtimeActive) return false;
+    const operation = agent.activeOperation;
+    const current = readRegistry(ownerCwd(agent)).find((entry) => entry.id === agent.id);
+    if (!operationMatches(current, operation)) return false;
+    const content = formatCompletionMessage(agent.name, type, operation, report);
+    try {
+      pi.sendMessage({ customType: type === "completed" ? "herdmesh_complete" : `herdmesh_${type}`, content, display: true, details: { agent, operation, report } }, { deliverAs: "followUp", triggerTurn: true });
+      return true;
+    } catch { return false; }
+  };
+
+  const notifyStored = (cwd: string, result: CompletionResult): boolean => {
+    if (!runtimeActive) return false;
+    const agent = { id: result.agentId, name: result.agentName, role: result.agentName, paneId: result.paneId, cwd, parentPaneId: result.parentPaneId, parentAgent: result.parentAgent, persistent: result.persistent === true, state: result.outcome === "completed" ? "done" as const : result.outcome, createdAt: result.completedAt, activeOperation: result.operation };
+    const content = formatCompletionMessage(result.agentName, result.outcome, result.operation, result.report);
+    try { pi.sendMessage({ customType: result.outcome === "completed" ? "herdmesh_complete" : `herdmesh_${result.outcome}`, content, display: true, details: { agent, operation: result.operation, report: result.report } }, { deliverAs: "followUp", triggerTurn: true }); return transitionDelivery(cwd, result.operationId, "pending", "notified"); } catch { return false; }
+  };
+
+  const settle = async (item: ManagedAgent, controller: AbortController, reportMarker = item.task) => {
+    if (controller.signal.aborted) return;
+    let current = readRegistry(ownerCwd(item)).find((entry) => entry.id === item.id);
+    if (!operationMatches(current, item.activeOperation)) return;
+    if (item.activeOperation?.deadlineAt && Date.parse(item.activeOperation.deadlineAt) <= Date.now()) {
+      const report = parseCompletionReport("Worker operation timeout", { outcome: "failed" });
+      const failed = patchAgent(ownerCwd(item), item.id, { state: "failed", lastError: "timeout", activeOperation: terminalOperation(item.activeOperation, "failed"), completionReport: report });
+      if (failed) { commitTerminal(failed, "failed", report); await cleanupEphemeral(failed); }
+      return;
+    }
+    if (current?.activeOperation?.status && current.activeOperation.status !== "active") return;
+    let state: AgentState = "idle";
+    try {
+      const list = await liveAgents(runner, controller.signal);
+      const live = list.find((entry) => matchesLive(entry, item.name) || entry.pane_id === item.paneId);
+      state = managedState(live?.agent_status, item.persistent);
+    } catch {
+      state = "unknown";
+    }
+    if (state === "working" || state === "starting") {
+      const remaining = item.activeOperation?.deadlineAt ? Math.max(1_000, Date.parse(item.activeOperation.deadlineAt) - Date.now()) : DAY_MS;
+      await runner(["agent", "wait", item.name, "--until", "idle", "--until", "done", "--until", "blocked", "--timeout", String(remaining)], { signal: controller.signal, timeoutMs: remaining + 5_000 });
+      const list = await liveAgents(runner, controller.signal);
+      state = managedState(list.find((entry) => matchesLive(entry, item.name) || entry.pane_id === item.paneId)?.agent_status, item.persistent);
+    }
+    const raw = await readAgent(runner, item.name, reportMarker).catch(() => "");
+    // Herdr's observed state is authoritative. Worker prose is only report
+    // metadata and must not turn an idle completion into failed/interrupted.
+    const observedOutcome: CompletionOutcome | undefined = state === "blocked"
+      ? "blocked"
+      : state === "idle" || state === "done" ? "completed" : undefined;
+    if (!observedOutcome) throw new Error("Worker disappeared before reaching a settled state");
+    const report = { ...parseCompletionReport(raw, { outcome: observedOutcome }), outcome: observedOutcome };
+    current = readRegistry(ownerCwd(item)).find((entry) => entry.id === item.id);
+    if (!operationMatches(current, item.activeOperation) || (current?.activeOperation && current.activeOperation.status !== "active")) return;
+    if (state === "blocked") {
+      const operation = item.activeOperation ? terminalOperation(item.activeOperation, "blocked") : undefined;
+      const blocked = patchAgent(ownerCwd(item), item.id, { state: "blocked", activeOperation: operation, completionReport: { ...report, outcome: "blocked" } });
+      if (blocked) commitTerminal(blocked, "blocked", blocked.completionReport!);
+      return;
+    }
+    const operation = item.activeOperation ? terminalOperation(item.activeOperation, observedOutcome!) : undefined;
+    const terminal = item.persistent ? "idle" : "done";
+    const done = patchAgent(ownerCwd(item), item.id, { state: terminal, activeOperation: operation, completionReport: report, completedAt: new Date().toISOString() });
+    if (!done) return;
+    commitTerminal(done, observedOutcome!, report);
+    if (!done.persistent && !controller.signal.aborted) {
+      await closeChild(runner, done.name, done.paneId);
+      updateRegistry(ownerCwd(done), (agents) => agents.filter((entry) => entry.id !== done.id));
+    }
+  };
+
+  const monitorExisting = (item: ManagedAgent) => {
+    if (monitors.has(item.id) || ["idle", "done", "failed", "interrupted", "closing"].includes(item.state)) return;
+    const controller = new AbortController();
+    monitors.set(item.id, controller);
+    void settle(item, controller).catch(async (error) => {
+      if (controller.signal.aborted) return;
+      const timedOut = !!item.activeOperation?.deadlineAt && Date.parse(item.activeOperation.deadlineAt) <= Date.now();
+      const report = parseCompletionReport(timedOut ? "Worker operation timeout" : (error instanceof Error ? error.message : String(error)), { outcome: "failed" });
+      const current = readRegistry(ownerCwd(item)).find((entry) => entry.id === item.id);
+      if (!operationMatches(current, item.activeOperation)) return;
+      const failed = patchAgent(ownerCwd(item), item.id, { state: "failed", lastError: report.raw, activeOperation: item.activeOperation ? terminalOperation(item.activeOperation, "failed") : undefined, completionReport: report });
+      if (failed) { commitTerminal(failed, "failed", report); await cleanupEphemeral(failed); }
+    }).finally(() => {
+      if (monitors.get(item.id) === controller) monitors.delete(item.id);
+    });
+  };
+
+  const supervisePrompt = (item: ManagedAgent, prompt: string, reportMarker = prompt) => {
+    const previous = monitors.get(item.id);
+    previous?.abort();
+    const controller = new AbortController();
+    monitors.set(item.id, controller);
+    void (async () => {
+      try {
+        patchAgent(ownerCwd(item), item.id, { state: "working", lastError: undefined });
+        const remaining = item.activeOperation?.deadlineAt ? Math.max(1_000, Date.parse(item.activeOperation.deadlineAt) - Date.now()) : DAY_MS;
+        await runner([
+          "agent", "prompt", item.name, prompt, "--wait", "--until", "idle", "--until", "done", "--until", "blocked", "--timeout", String(remaining),
+        ], { signal: controller.signal, timeoutMs: remaining + 5_000 });
+        await settle(item, controller, reportMarker);
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        const timedOut = !!item.activeOperation?.deadlineAt && Date.parse(item.activeOperation.deadlineAt) <= Date.now();
+        const report = parseCompletionReport(timedOut ? "Worker operation timeout" : (error instanceof Error ? error.message : String(error)), { outcome: "failed" });
+        const current = readRegistry(ownerCwd(item)).find((entry) => entry.id === item.id);
+        if (!operationMatches(current, item.activeOperation)) return;
+        const failed = patchAgent(ownerCwd(item), item.id, { state: "failed", lastError: report.raw, activeOperation: item.activeOperation ? terminalOperation(item.activeOperation, "failed") : undefined, completionReport: report });
+        if (failed) { commitTerminal(failed, "failed", report); await cleanupEphemeral(failed); }
+      } finally {
+        if (monitors.get(item.id) === controller) monitors.delete(item.id);
+      }
+    })();
+  };
+
+  pi.on("session_start", async (_event, ctx) => {
+    runtimeActive = true;
+    const currentPane = process.env.HERDR_PANE_ID;
+    if (currentPane) for (const result of readResults(ctx.cwd)) {
+      if (result.delivery === "pending" && result.parentPaneId === currentPane) notifyStored(ctx.cwd, result);
+    }
+    // Every worker loads project extensions too. Only the Pi process that owns
+    // an agent may recover its monitor, otherwise children race the parent to
+    // report and close the same pane. Legacy active entries receive a persisted
+    // synthetic operation before monitoring so recovery is generation-safe.
+    for (const item of readRegistry(ctx.cwd)) {
+      if (!item.parentPaneId || item.parentPaneId !== currentPane) continue;
+      let recovered = item;
+      if (!item.activeOperation && ["starting", "working", "blocked", "unknown"].includes(item.state)) {
+        const operation = createOperation("spawn", item.task ?? `Recovered ${item.name}`, item.updatedAt ?? item.createdAt);
+        const agents = updateRegistry(ctx.cwd, (current) => current.map((entry) =>
+          entry.id === item.id && !entry.activeOperation ? { ...entry, activeOperation: operation } : entry,
+        ));
+        recovered = agents.find((entry) => entry.id === item.id) ?? item;
+      }
+      monitorExisting(recovered);
+    }
+  });
+
+  pi.on("session_shutdown", async () => {
+    runtimeActive = false;
+    for (const controller of monitors.values()) controller.abort();
+    monitors.clear();
+
+  });
+
+  const lifecycleMessage = (kind: CompletionOutcome) => (message: any, options: any, theme: Theme) => {
+    const details = message.details as { agent?: ManagedAgent; operation?: AgentOperation; report?: CompletionReport } | undefined;
+    const agent = details?.agent;
+    const operation = details?.operation ?? agent?.activeOperation;
+    const state: AgentState = kind === "completed" ? "done" : kind;
+    const container = new Container();
+    let header = `${stateMark(state, theme)} ${theme.fg("toolTitle", theme.bold("herd"))}${theme.fg("dim", " › ")}${theme.fg("accent", agent?.name ?? "worker")} ${theme.fg("muted", kind)}`;
+    if (operation) header += ` ${theme.fg("dim", `· ${operationLabel(operation)}`)}`;
+    if (agent) header += ` ${theme.fg("dim", `· ${agent.persistent ? "persistent" : "ephemeral"}`)}`;
+    container.addChild(new Text(header, options.outputPad, 0));
+    if (options.expanded && details?.report) container.addChild(new Markdown(details.report.raw, options.outputPad, 0, getMarkdownTheme()));
+    if (kind === "failed" && agent?.lastError) container.addChild(new Text(theme.fg("error", agent.lastError), options.outputPad, 0));
+    return container;
+  };
+  pi.registerMessageRenderer("herdmesh_complete", lifecycleMessage("completed"));
+  pi.registerMessageRenderer("herdmesh_completed", lifecycleMessage("completed"));
+  pi.registerMessageRenderer("herdmesh_blocked", lifecycleMessage("blocked"));
+  pi.registerMessageRenderer("herdmesh_failed", lifecycleMessage("failed"));
+  pi.registerMessageRenderer("herdmesh_interrupted", lifecycleMessage("interrupted"));
+
+  pi.registerTool({
+    name: "herd_spawn",
+    label: "Herdr subagent",
+    description: "Start an asynchronous worker with ephemeral default and return an operationId for correlation.",
+    promptGuidelines: ["Use herd_wait to block for completion, herd_result for stored output, herd_peek for live diagnostics, and herd_send only to steer active work."],
+    parameters: Type.Object({
+      name: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+      agent: Type.Optional(Type.String({ pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", description: "Profile from .pi/agents or .agents/agents" })),
+      task: Type.String({ minLength: 1, maxLength: MAX_INPUT_CHARS }),
+      persistent: Type.Optional(Type.Boolean({ description: "Keep alive after completion. Default: false; use only when explicitly requested." })),
+      separateTab: Type.Optional(Type.Boolean()),
+      spaceName: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+      tabName: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+      cwd: Type.Optional(Type.String({ minLength: 1, maxLength: 4096 })),
+      timeoutMs: Type.Optional(Type.Number({ minimum: 1000, maximum: DAY_MS })),
+    }),
+    async execute(_id, params, signal, onUpdate, ctx) {
+      if (signal?.aborted) throw new Error("Operation aborted");
+      const cwd = path.resolve(params.cwd ?? ctx.cwd);
+      try {
+        if (!fs.statSync(cwd).isDirectory()) throw new Error();
+      } catch {
+        throw new Error(`Working directory does not exist: ${cwd}`);
+      }
+      const profile = loadProfile(cwd, params.agent) ?? { prompt: "", args: [] };
+      const operation = createOperation("spawn", params.task, new Date().toISOString(), params.timeoutMs);
+      const taskSlug = slug(params.task, 22);
+      const baseName = slug(params.name ?? `${params.agent ?? "worker"}-${taskSlug}`, 28);
+      const existingNames = new Set((await liveAgents(runner, signal)).map((entry) => entry.name ?? entry.agent));
+      let name = baseName;
+      if (existingNames.has(name) || readRegistry(ctx.cwd).some((entry) => entry.name === name)) name = `${baseName}-${randomUUID().slice(0, 4)}`;
+      const separateTab = params.separateTab !== false;
+      const workspaceId = process.env.HERDR_WORKSPACE_ID;
+      let tabId: string | undefined;
+      let paneId: string | undefined;
+      onUpdate?.(textResult(`Creating pane for ${name}…`, { action: "spawn" }));
+      try {
+        const created = separateTab
+          ? resultValue<any>(await runner(["tab", "create", ...(workspaceId ? ["--workspace", workspaceId] : []), "--cwd", cwd, "--label", params.tabName ?? taskSlug, "--no-focus"], { signal, timeoutMs: 30_000 }))
+          : resultValue<any>(await runner(["pane", "split", "--current", "--direction", "right", "--cwd", cwd, "--no-focus"], { signal, timeoutMs: 30_000 }));
+        tabId = created?.tab?.tab_id ?? created?.tab_id;
+        paneId = created?.root_pane?.pane_id ?? created?.pane?.pane_id ?? created?.pane_id;
+        if (!paneId) throw new Error("Herdr did not return a new pane id");
+        onUpdate?.(textResult(`Starting Pi worker ${name}…`, { action: "spawn" }));
+        await runner(["agent", "start", name, "--kind", "pi", "--pane", paneId, "--timeout", "120000", ...(profile.args.length ? ["--", ...profile.args] : [])], { signal, timeoutMs: 125_000 });
+        if (params.spaceName && workspaceId) await runner(["workspace", "rename", workspaceId, params.spaceName], { signal, timeoutMs: 10_000 });
+        if (tabId && params.tabName) await runner(["tab", "rename", tabId, params.tabName], { signal, timeoutMs: 10_000 });
+      } catch (error) {
+        if (paneId) await closeChild(runner, name, paneId);
+        throw error;
+      }
+      const parentLive = (await liveAgents(runner, signal)).find((entry) => entry.pane_id === process.env.HERDR_PANE_ID);
+      const parent = parentLive?.name ?? parentLive?.agent;
+      const now = new Date().toISOString();
+      const item: ManagedAgent = {
+        id: randomUUID(), name, role: params.agent ?? name, paneId: paneId!, tabId, workspaceId,
+        parentPaneId: process.env.HERDR_PANE_ID, parentAgent: parent, cwd, registryCwd: ctx.cwd, task: params.task,
+        state: "starting", persistent: params.persistent === true, createdAt: now, updatedAt: now,
+        activeOperation: operation,
+      };
+      updateRegistry(ctx.cwd, (agents) => [...agents.filter((entry) => entry.name !== name), item]);
+      const parentTarget = process.env.HERDR_PANE_ID;
+      const coordination = parentTarget ? `${parentTarget}${parent ? ` (${parent})` : ""}` : "none";
+      const deadline = operation.deadlineAt ? `Deadline: ${operation.deadlineAt}\n` : "";
+      const prompt = `${profile.prompt}Task: ${params.task}\nParent: ${coordination}\nOperation ID: ${operation.operationId}\n${deadline}Send only to report a blocker, using herd_send.\nOutcome contract: finish with outcome; files; checks; risks.`;
+      supervisePrompt(item, prompt, params.task);
+      return textResult(`Spawned ${name} in ${paneId} (operationId ${operation.operationId}). Completion will arrive asynchronously.`, { action: "spawn", agent: { ...item, state: "working" }, operation });
+    },
+    renderCall(args, theme) {
+      const task = args.task?.length > 90 ? `${args.task.slice(0, 87)}...` : args.task;
+      return renderCall("spawn", args.agent ?? args.name ?? "worker", theme, `${args.persistent === true ? "persistent" : "ephemeral"} · ${task ?? ""}`);
+    },
+    renderResult,
+  });
+
+  pi.registerTool({
+    name: "herd_send", label: "Send to Herdr agent", description: "Steer an active worker without waiting or correlating a result.",
+    parameters: Type.Object({ target: AgentId, message: Type.String({ minLength: 1, maxLength: MAX_INPUT_CHARS }), timeoutMs: Type.Optional(Type.Number({ minimum: 1000, maximum: DAY_MS })) }),
+    async execute(_id, params, signal, _onUpdate, ctx) {
+      const agent = readRegistry(ctx.cwd).find((entry) => entry.name === params.target || entry.paneId === params.target);
+      const live = (await liveAgents(runner, signal)).find((entry) => matchesLive(entry, params.target));
+      if (!live) throw new Error(`Herdr agent '${params.target}' is not live`);
+      let operation: AgentOperation | undefined;
+      let renderedAgent: ManagedAgent | undefined;
+      if (agent) {
+        // A send to an already-working worker is steering, not a new turn:
+        // preserve its operation and monitor and never correlate a completion
+        // with this non-blocking message.
+        if (live.agent_status === "working") {
+          await runner(["agent", "prompt", params.target, params.message], { signal, timeoutMs: 15_000 });
+          renderedAgent = { ...agent };
+        } else {
+          operation = createOperation("send", params.message, new Date().toISOString(), params.timeoutMs);
+          renderedAgent = patchAgent(ctx.cwd, agent.id, { state: "working", activeOperation: operation });
+          if (renderedAgent) supervisePrompt(renderedAgent, params.message, params.message);
+        }
+      } else {
+        await runner(["agent", "prompt", params.target, params.message], { signal, timeoutMs: 15_000 });
+      }
+      return textResult(`Message delivered to ${params.target}.`, { action: "send", agent: renderedAgent ?? (agent ? { ...agent, state: "working" } : undefined), operation, message: params.message });
+    },
+    renderCall(args, theme) { return renderCall("send", args.target, theme); }, renderResult,
+  });
+
+  pi.registerTool({
+    name: "herd_ask", label: "Ask Herdr agent", description: "Ask an idle worker a question and wait inline for its turn to settle.",
+    parameters: Type.Object({ target: AgentId, message: Type.String({ minLength: 1, maxLength: MAX_INPUT_CHARS }), timeoutMs: Type.Optional(Type.Number({ minimum: 1000, maximum: DAY_MS })) }),
+    async execute(_id, params, signal, onUpdate, ctx) {
+      const timeout = params.timeoutMs ?? 120_000;
+      const before = (await liveAgents(runner, signal)).find((entry) => matchesLive(entry, params.target));
+      if (before?.agent_status === "working") {
+        throw new Error(`${params.target} is already working; herd_ask cannot safely associate a reply. Use herd_send or wait for it to settle.`);
+      }
+      onUpdate?.(textResult(`Waiting for ${params.target}…`, { action: "ask" }));
+      await runner(["agent", "prompt", params.target, params.message, "--wait", "--until", "idle", "--until", "done", "--until", "blocked", "--timeout", String(timeout)], { signal, timeoutMs: timeout + 5_000 });
+      const raw = await readAgent(runner, params.target, params.message);
+      const agent = readRegistry(ctx.cwd).find((entry) => entry.name === params.target || entry.paneId === params.target);
+      const currentLive = (await liveAgents(runner, signal)).find((entry) => matchesLive(entry, params.target));
+      const state = managedState(currentLive?.agent_status, agent?.persistent ?? false);
+      const report = parseCompletionReport(raw, { outcome: state === "blocked" ? "blocked" : "completed" });
+      const renderedAgent = agent ? { ...agent, state } : undefined;
+      await applyInlineState(ctx.cwd, agent, state);
+      return textResult(raw, { action: "ask", agent: renderedAgent, report });
+    },
+    renderCall(args, theme) { return renderCall("ask", args.target, theme); }, renderResult,
+  });
+
+  pi.registerTool({
+    name: "herd_result", label: "Herdr result", description: "Read a stored terminal result without waiting or changing delivery.",
+    parameters: Type.Object({ operationId: Type.Optional(Type.String()), target: Type.Optional(AgentId) }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      if (!params.operationId && !params.target) throw new Error("operationId or target is required");
+      const result = findResult(ctx.cwd, params.operationId ?? params.target);
+      if (!result) throw new Error("No terminal result found");
+      return textResult(result, { action: "result" });
+    },
+    renderCall(args, theme) { return renderCall("result", args.operationId ?? args.target, theme); }, renderResult,
+  });
+
+  pi.registerTool({
+    name: "herd_peek", label: "Peek Herdr agent", description: "Inspect a worker and its live diagnostics read-only.",
+    parameters: Type.Object({ target: AgentId, lines: Type.Optional(Type.Number({ minimum: 1, maximum: 100 })) }),
+    async execute(_id, params, signal, _onUpdate, ctx) {
+      const requestedLines = params.lines ?? 20;
+      const managed = readRegistry(ctx.cwd).find((entry) => entry.name === params.target || entry.paneId === params.target || entry.id === params.target || entry.activeOperation?.operationId === params.target);
+      const persisted = findResult(ctx.cwd, params.target);
+      const live = (await liveAgents(runner, signal)).find((entry) => matchesLive(entry, params.target) || (managed && entry.pane_id === managed.paneId));
+      const operation = managed?.activeOperation ?? (persisted?.operationId === params.target ? persisted.operation : undefined);
+      const deadlineAt = operation?.deadlineAt;
+      const remainingMs = deadlineAt ? Math.max(0, Date.parse(deadlineAt) - Date.now()) : undefined;
+      let tail: string | undefined;
+      // A closed ephemeral worker is intentionally served only from the result store.
+      if (live && (live.name ?? live.agent ?? live.pane_id)) {
+        tail = await readAgent(runner, live.name ?? live.agent ?? live.pane_id!, undefined, requestedLines);
+      }
+      return textResult({
+        target: params.target,
+        managed: managed ? { ...managed, state: live ? managedState(live.agent_status, managed.persistent) : managed.state } : undefined,
+        live,
+        operation,
+        deadlineAt,
+        remainingMs,
+        result: persisted,
+        persistedResult: persisted,
+        tail,
+      }, { action: "peek", agent: managed || undefined, operation, message: tail });
+    },
+    renderCall(args, theme) { return renderCall("peek", args.target, theme, `${args.lines ?? 20} lines`); }, renderResult,
+  });
+
+  pi.registerTool({
+    name: "herd_wait", label: "Wait for Herdr result", description: "Wait for a terminal operation without interrupting the worker.",
+    parameters: Type.Object({ operationId: Type.Optional(Type.String()), target: Type.Optional(AgentId), timeoutMs: Type.Optional(Type.Number({ minimum: 100, maximum: DAY_MS })) }),
+    async execute(_id, params, signal, _onUpdate, ctx) {
+      const key = params.operationId ?? params.target;
+      if (!key) throw new Error("operationId or target is required");
+      waiters.set(key, (waiters.get(key) ?? 0) + 1);
+      try {
+        const deadline = Date.now() + (params.timeoutMs ?? DAY_MS);
+        while (Date.now() < deadline) {
+          if (signal?.aborted) throw new Error("Wait aborted");
+          const agent = params.target ? readRegistry(ctx.cwd).find((entry) => entry.name === params.target || entry.paneId === params.target || entry.id === params.target) : undefined;
+          const lookup = params.operationId ?? (agent?.activeOperation?.operationId ?? params.target);
+          let result = findResult(ctx.cwd, lookup);
+          // Recover terminal legacy registry entries that predate the result store.
+          if (!result && agent?.activeOperation && agent.completionReport && agent.activeOperation.status && agent.activeOperation.status !== "active") {
+            result = commitResult(ctx.cwd, { operationId: agent.activeOperation.operationId, agentId: agent.id, agentName: agent.name, paneId: agent.paneId, operation: agent.activeOperation, outcome: agent.activeOperation.status, report: agent.completionReport, delivery: "wait-suppressed" });
+          }
+          if (result) return textResult(result, { action: "wait", operation: result.operation, report: result.report });
+          await new Promise<void>((resolve, reject) => { const timer = setTimeout(resolve, Math.min(250, Math.max(1, deadline - Date.now()))); signal?.addEventListener("abort", () => { clearTimeout(timer); reject(new Error("Wait aborted")); }, { once: true }); });
+        }
+        throw new Error("Wait timed out");
+      } finally { const count = (waiters.get(key) ?? 1) - 1; if (count > 0) waiters.set(key, count); else waiters.delete(key); }
+    },
+    renderCall(args, theme) { return renderCall("wait", args.operationId ?? args.target, theme); }, renderResult,
+  });
+
+  pi.registerTool({
+    name: "herd_list", label: "List Herdr agents", description: "List the managed worker roster and live state.",
+    parameters: Type.Object({}),
+    async execute(_id, _params, signal, _onUpdate, ctx) {
+      const live = await liveAgents(runner, signal);
+      const byPane = new Map(live.map((entry) => [entry.pane_id, entry]));
+      const agents = updateRegistry(ctx.cwd, (current) => current.map((agent) => {
+        const found = byPane.get(agent.paneId);
+        return found ? { ...agent, state: managedState(found.agent_status, agent.persistent), updatedAt: new Date().toISOString() } : { ...agent, state: "unknown" as const };
+      }));
+      const profiles = profileNames(ctx.cwd);
+      const managedLines = agents.map((agent) =>
+        `- ${agent.name}: ${agent.state}, ${agent.persistent ? "persistent" : "ephemeral"}, ${agent.paneId}${agent.activeOperation ? `, ${operationLabel(agent.activeOperation)}` : ""}`,
+      );
+      const liveLines = live.map((agent) =>
+        `- ${agent.name ?? agent.agent ?? "unknown"}: ${normalizeState(agent.agent_status)}, ${agent.pane_id ?? "no pane"}`,
+      );
+      const summary = [
+        `Profiles: ${profiles.join(", ") || "none"}`,
+        `Managed (${agents.length}):${managedLines.length ? `\n${managedLines.join("\n")}` : " none"}`,
+        `Live (${live.length}):${liveLines.length ? `\n${liveLines.join("\n")}` : " none"}`,
+      ].join("\n");
+      return textResult(summary, { action: "list", agents, profiles, live });
+    },
+    renderCall(_args, theme) { return renderCall("list", undefined, theme); }, renderResult,
+  });
+
+  pi.registerTool({
+    name: "herd_resume", label: "Resume Herdr agent", description: "Send a correlated follow-up task to a persistent or blocked worker, optionally waiting inline.",
+    parameters: Type.Object({ target: AgentId, task: Type.String({ minLength: 1, maxLength: MAX_INPUT_CHARS }), wait: Type.Optional(Type.Boolean()), timeoutMs: Type.Optional(Type.Number({ minimum: 1000, maximum: DAY_MS })) }),
+    async execute(_id, params, signal, onUpdate, ctx) {
+      const agent = readRegistry(ctx.cwd).find((entry) => entry.name === params.target || entry.paneId === params.target);
+      const before = (await liveAgents(runner, signal)).find((entry) => matchesLive(entry, params.target));
+      if (before?.agent_status === "working") {
+        throw new Error(`${params.target} is already working. Use herd_send to steer it or wait before resuming.`);
+      }
+      if (params.wait) {
+        const timeout = params.timeoutMs ?? 120_000;
+        onUpdate?.(textResult(`Waiting for ${params.target}…`, { action: "resume", agent }));
+        await runner(["agent", "prompt", params.target, params.task, "--wait", "--until", "idle", "--until", "done", "--until", "blocked", "--timeout", String(timeout)], { signal, timeoutMs: timeout + 5_000 });
+        const raw = await readAgent(runner, params.target, params.task);
+        const currentLive = (await liveAgents(runner, signal)).find((entry) => matchesLive(entry, params.target));
+        const state = managedState(currentLive?.agent_status, agent?.persistent ?? false);
+        const report = parseCompletionReport(raw, { outcome: state === "blocked" ? "blocked" : "completed" });
+        await applyInlineState(ctx.cwd, agent, state);
+        return textResult(raw, { action: "resume", agent: agent ? { ...agent, state } : undefined, report });
+      }
+      const operation = createOperation("resume", params.task, new Date().toISOString(), params.timeoutMs);
+      let renderedAgent: ManagedAgent | undefined;
+      if (agent) {
+        renderedAgent = patchAgent(ctx.cwd, agent.id, { state: "working", activeOperation: operation });
+        if (renderedAgent) supervisePrompt(renderedAgent, params.task, params.task);
+      } else await runner(["agent", "prompt", params.target, params.task], { signal, timeoutMs: 15_000 });
+      return textResult(`Follow-up sent to ${params.target}.`, { action: "resume", agent: renderedAgent ?? (agent ? { ...agent, state: "working", activeOperation: operation } : undefined), operation });
+    },
+    renderCall(args, theme) { return renderCall("resume", args.target, theme); }, renderResult,
+  });
+
+  pi.registerTool({
+    name: "herd_interrupt", label: "Interrupt Herdr agent", description: "Interrupt the current worker turn while keeping its pane open.",
+    parameters: Type.Object({ target: AgentId }),
+    async execute(_id, params, signal, _onUpdate, ctx) {
+      const agent = readRegistry(ctx.cwd).find((entry) => entry.name === params.target || entry.paneId === params.target);
+      await runner(["agent", "send-keys", params.target, "esc"], { signal, timeoutMs: 10_000 });
+      const report = parseCompletionReport("Interrupt requested by parent.", { outcome: "interrupted" });
+      const current = agent && readRegistry(ctx.cwd).find((entry) => entry.id === agent.id);
+      const interrupted = current && current.state !== "closing" ? patchAgent(ctx.cwd, current.id, {
+        state: "interrupted",
+        activeOperation: current.activeOperation ? terminalOperation(current.activeOperation, "interrupted") : undefined,
+        completionReport: report,
+        completedAt: new Date().toISOString(),
+      }) : undefined;
+      if (interrupted) {
+        monitors.get(interrupted.id)?.abort();
+        commitTerminal(interrupted, "interrupted", report);
+      }
+      return textResult(`Interrupt requested for ${params.target}.`, { action: "interrupt", agent: interrupted ?? agent, operation: interrupted?.activeOperation, report, message: "Interrupt requested" });
+    },
+    renderCall(args, theme) { return renderCall("interrupt", args.target, theme); }, renderResult,
+  });
+
+  pi.registerTool({
+    name: "herd_close", label: "Close Herdr agent", description: "Close a worker, its pane, and unregister it.",
+    parameters: Type.Object({ target: AgentId }),
+    async execute(_id, params, _signal, onUpdate, ctx) {
+      const agent = readRegistry(ctx.cwd).find((entry) => entry.name === params.target || entry.paneId === params.target);
+      if (!agent) throw new Error(`Managed agent '${params.target}' not found`);
+      patchAgent(ctx.cwd, agent.id, { state: "closing" });
+      monitors.get(agent.id)?.abort();
+      onUpdate?.(textResult(`Closing ${agent.name}…`, { action: "close", agent: { ...agent, state: "closing" } }));
+      await closeChild(runner, agent.name, agent.paneId);
+      updateRegistry(ctx.cwd, (agents) => agents.filter((entry) => entry.id !== agent.id));
+      return textResult(`Closed ${agent.name}.`, { action: "close", agent: { ...agent, state: "done" } });
+    },
+    renderCall(args, theme) { return renderCall("close", args.target, theme); }, renderResult,
+  });
+  };
+}
+
