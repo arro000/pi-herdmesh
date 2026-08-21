@@ -23,9 +23,16 @@ export interface ManagedAgent {
   completedAt?: string;
   lastError?: string;
   sessionId?: string;
-  contextMode?: "fresh" | "fork";
+  contextMode?: "fresh" | "fork" | "handoff";
   sessionFile?: string;
+  ownerFile?: string;
+  peerGroup?: string;
+  peerNames?: string[];
+  allowNestedHerd?: boolean;
+  notify?: "always" | "if-not-waited" | "blockers-only" | "never";
   /** Latest operation is retained for correlation and reload recovery. Legacy entries may omit it. */
   activeOperation?: AgentOperation;
+  /** Structured report submitted by herd_report; terminal scraping remains the fallback. */
+  submittedReport?: { operationId: string; report: CompletionReport };
   completionReport?: CompletionReport;
 }
