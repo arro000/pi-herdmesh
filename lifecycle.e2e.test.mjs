@@ -161,6 +161,18 @@ function completionRaw(files = ["worker.ts"]) {
   assert.deepEqual(pi.messages[0].message.details.report.files, ["persistent.ts"]);
 }));
 
+test("spawn aligns Pi/intercom name and teaches direct peer coordination", async () => withHarness(async ({ cwd, herdr, execute }) => {
+  const spawned = await execute("herd_spawn", { name: "ping-player", task: "play directly with pong", persistent: true });
+  const start = herdr.calls.find(({ args }) => args[0] === "agent" && args[1] === "start");
+  assert.deepEqual(start.args.slice(-2), ["--name", "ping-player"]);
+  const prompt = herdr.calls.find(({ args }) => args[0] === "agent" && args[1] === "prompt");
+  assert.match(prompt.args[3], /Your Pi\/intercom session name is ping-player/);
+  assert.match(prompt.args[3], /use intercom list then intercom send\/ask/);
+  assert.match(prompt.args[3], /\[HERDMESH_OPERATION:[0-9a-f-]{36}\]$/i);
+  herdr.complete(spawnedName(spawned), "idle", completionRaw());
+  await waitFor(() => readRegistry(cwd)[0]?.state === "idle");
+}));
+
  test("blocked completion has a distinct blocked notification", async () => withHarness(async ({ cwd, herdr, pi, execute }) => {
   const result = await execute("herd_spawn", { task: "blocked task", persistent: true });
   const name = spawnedName(result);
@@ -249,6 +261,30 @@ function completionRaw(files = ["worker.ts"]) {
   await waitFor(() => pi.messages.length === 1);
   assert.equal(pi.messages[0].message.details.operation.operationId, originalId);
   assert.equal(readRegistry(cwd)[0].activeOperation.operationId, originalId);
+}));
+
+test("waited resume is correlated and returns only the new turn", async () => withHarness(async ({ cwd, herdr, pi, execute }) => {
+  const spawned = await execute("herd_spawn", { task: "initial turn", persistent: true });
+  const name = spawnedName(spawned);
+  herdr.complete(name, "idle", completionRaw(["initial.ts"]));
+  await waitFor(() => readRegistry(cwd)[0]?.state === "idle");
+
+  const resumedPromise = execute("herd_resume", { target: name, task: "a long follow-up that may wrap", wait: true, timeoutMs: 2_000 });
+  await waitFor(() => herdr.pending.has(name));
+  const promptCalls = herdr.calls.filter(({ args }) => args[0] === "agent" && args[1] === "prompt" && args[2] === name);
+  const wireTask = promptCalls.at(-1).args[3];
+  const marker = wireTask.match(/\[HERDMESH_OPERATION:[0-9a-f-]{36}\]/i)?.[0];
+  assert.ok(marker);
+  herdr.complete(name, "idle", `OLD TURN THAT MUST NOT LEAK\n${marker}\nNEW TURN ONLY`);
+
+  const resumed = await resumedPromise;
+  assert.equal(resumed.content[0].text, "NEW TURN ONLY");
+  assert.equal(resumed.details.operation.kind, "resume");
+  assert.equal(readRegistry(cwd)[0].activeOperation.operationId, resumed.details.operation.operationId);
+  assert.equal(readResults(cwd).at(-1).operationId, resumed.details.operation.operationId);
+  assert.equal(pi.messages.length, 1, "waited resume must suppress an automatic duplicate notification");
+  const readCall = herdr.calls.findLast(({ args }) => args[0] === "agent" && args[1] === "read");
+  assert.ok(readCall.args.includes("recent-unwrapped"));
 }));
 
 test("herd_result requires an explicit query", async () => withHarness(async ({ execute }) => {
@@ -386,7 +422,10 @@ test("tool descriptions and prompt guideline stay within context budget", async 
   assert.ok(tools.reduce((sum, tool) => sum + tool.description.length, 0) <= 1000);
   const guided = tools.filter((tool) => tool.promptGuidelines);
   assert.equal(guided.length, 1);
-  assert.deepEqual(guided[0].promptGuidelines, ["Use herd_wait to block for completion, herd_result for stored output, herd_peek for live diagnostics, and herd_send only to steer active work."]);
+  assert.deepEqual(guided[0].promptGuidelines, [
+    "Use herd_wait to block for completion, herd_result for stored output, herd_peek for live diagnostics, and herd_send only to steer active work.",
+    "When workers must converse with each other, give them stable names and instruct them to use intercom directly; do not relay routine peer messages through herd_resume.",
+  ]);
 }));
 
 test("long completion stays compact while herd_result retains raw", async () => withHarness(async ({ cwd, herdr, pi, execute }) => {

@@ -58,7 +58,7 @@ Git and npm installation can use Pi's standard package sources once the reposito
 | `herd_interrupt` | Interrupt the active turn |
 | `herd_close` | Exit, close, and unregister a worker |
 
-Herdmesh also bundles the protocol-compatible pi-intercom 0.10.1 extension for direct local session messaging (`intercom`, `/intercom`, and Alt+M). Its broker, client, UI, config, extension channel API, and skill are vendored under [`intercom/`](intercom/README.md); existing `~/.pi/agent/intercom` configuration and broker protocol remain compatible. Internal callers that do not load the interactive extension may use `intercom/transient.ts` for a short-lived send or roster lookup.
+Herdmesh also bundles the protocol-compatible pi-intercom 0.10.1 extension for direct local session messaging (`intercom`, `/intercom`, and Alt+M). Its broker, client, UI, config, extension channel API, and skill are vendored under [`intercom/`](intercom/README.md); existing `~/.pi/agent/intercom` configuration and broker protocol remain compatible. Spawned workers are given a Pi session name matching their Herdr name, so peers can discover them with `intercom({ action: "list" })` and communicate directly with `send`/`ask` instead of using the parent as a relay. Every participating Pi process must load this package and have Intercom enabled; a parent launched only with `pi -e ./index.ts` does not automatically pass that CLI flag to child processes. Internal callers that do not load the interactive extension may use `intercom/transient.ts` for a short-lived send or roster lookup.
 
 Examples:
 
@@ -78,9 +78,11 @@ To retain a worker, the caller must explicitly pass:
 { "persistent": true }
 ```
 
+Persistence means the pane and session remain reusable after the current operation and transition to `idle`; it does not mean the model remains blocked waiting for messages. Use `herd_resume` to start a new correlated turn. Omit `agent` to use normal Pi model/settings; `agent` must be the exact name of an existing project profile, and there is no implicit `default` profile.
+
 ## Agent profiles
 
-Profiles must be project-local Markdown files in one of these directories:
+The optional `agent` parameter selects a profile. Profiles must be project-local Markdown files in one of these directories:
 
 ```text
 .pi/agents/<name>.md

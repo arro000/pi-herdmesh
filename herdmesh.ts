@@ -21,8 +21,8 @@ const MAX_INPUT_CHARS = 32_000;
 const SpawnSpec = Type.Object({
   task: Type.String({ minLength: 1, maxLength: MAX_INPUT_CHARS }),
   name: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
-  agent: Type.Optional(Type.String({ pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" })),
-  persistent: Type.Optional(Type.Boolean()),
+  agent: Type.Optional(Type.String({ pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", description: "Exact project profile name; omit to use Pi defaults (there is no implicit 'default' profile)." })),
+  persistent: Type.Optional(Type.Boolean({ description: "Keep the pane/session reusable after the turn settles; it becomes idle, not a blocking listener." })),
   separateTab: Type.Optional(Type.Boolean()),
   spaceName: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
   tabName: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
@@ -100,9 +100,12 @@ async function liveAgents(runner: HerdrRunner, signal?: AbortSignal): Promise<Li
   return Array.isArray(value?.agents) ? value.agents : Array.isArray(value) ? value : [];
 }
 
+const operationMarker = (operationId: string) => `[HERDMESH_OPERATION:${operationId}]`;
+const correlatedPrompt = (prompt: string, operationId: string) => `${prompt}\n\n${operationMarker(operationId)}`;
+
 async function readAgent(runner: HerdrRunner, target: string, afterText?: string, lines = 20): Promise<string> {
   const value = resultValue(await runner([
-    "agent", "read", target, "--source", "detection", "--lines", String(Math.min(100, Math.max(1, lines))),
+    "agent", "read", target, "--source", "recent-unwrapped", "--lines", String(Math.min(100, Math.max(1, lines))),
   ], { timeoutMs: 15_000 }));
   let raw = typeof value === "string" ? value : JSON.stringify(value, null, 2);
   if (afterText) {
@@ -307,7 +310,7 @@ export function createHerdmeshExtension(
       if (failed) { commitTerminal(failed, "failed", report); await cleanupEphemeral(failed); }
       return;
     }
-    const raw = await readAgent(runner, item.name, reportMarker).catch(() => "");
+    const raw = await readAgent(runner, item.name, reportMarker, COMPLETION_LINES).catch(() => "");
     // A worker may reach a settled state before the deadline while collecting
     // its report crosses it. The deadline wins over a late completion.
     if (item.activeOperation?.deadlineAt && Date.parse(item.activeOperation.deadlineAt) <= Date.now()) {
@@ -459,16 +462,19 @@ export function createHerdmeshExtension(
   pi.registerTool({
     name: "herd_spawn",
     label: "Herdr subagent",
-    description: "Start an asynchronous worker with ephemeral default and return an operationId for correlation.",
-    promptGuidelines: ["Use herd_wait to block for completion, herd_result for stored output, herd_peek for live diagnostics, and herd_send only to steer active work."],
+    description: "Start an asynchronous worker (ephemeral by default) and return an operationId. Omit agent unless an exact project profile is known.",
+    promptGuidelines: [
+      "Use herd_wait to block for completion, herd_result for stored output, herd_peek for live diagnostics, and herd_send only to steer active work.",
+      "When workers must converse with each other, give them stable names and instruct them to use intercom directly; do not relay routine peer messages through herd_resume.",
+    ],
     parameters: Type.Object({
       name: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
-      agent: Type.Optional(Type.String({ pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", description: "Profile from .pi/agents or .agents/agents" })),
+      agent: Type.Optional(Type.String({ pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", description: "Exact profile from .pi/agents or .agents/agents; omit to use Pi defaults. Never invent 'default'." })),
       task: Type.Optional(Type.String({ minLength: 1, maxLength: MAX_INPUT_CHARS })),
       tasks: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: MAX_INPUT_CHARS }), { minItems: 1, maxItems: 128, description: "Spawn one worker for each task in this list." })),
       names: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 64 }), { minItems: 1, maxItems: 128, description: "Optional names matching tasks by index." })),
       workers: Type.Optional(Type.Array(SpawnSpec, { minItems: 1, maxItems: 128, description: "Per-worker spawn specifications; each worker can override persistence, profile, context, limits, cwd and timeout." })),
-      persistent: Type.Optional(Type.Boolean({ description: "Keep alive after completion. Default: false; use only when explicitly requested." })),
+      persistent: Type.Optional(Type.Boolean({ description: "Keep the pane/session reusable after settlement. The worker becomes idle; it does not remain blocked listening. Default: false." })),
       separateTab: Type.Optional(Type.Boolean()),
       spaceName: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
       tabName: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
@@ -548,8 +554,12 @@ export function createHerdmeshExtension(
         paneId = created?.root_pane?.pane_id ?? created?.pane?.pane_id ?? created?.pane_id;
         if (!paneId) throw new Error("Herdr did not return a new pane id");
         onUpdate?.(textResult(`Starting Pi worker ${name}…`, { action: "spawn" }));
-        const workerArgs = forkFile ? ["--session", forkFile, ...profile.args, ...(params.args ?? [])] : [...profile.args, ...(params.args ?? [])];
-        await runner(["agent", "start", name, "--kind", "pi", "--pane", paneId, "--timeout", "120000", ...(workerArgs.length ? ["--", ...workerArgs] : [])], { signal, timeoutMs: 125_000 });
+        // Match the Pi/intercom presence name to the Herdr name so peers can
+        // address this worker directly instead of depending on an unnamed alias.
+        const workerArgs = forkFile
+          ? ["--session", forkFile, ...profile.args, ...(params.args ?? []), "--name", name]
+          : [...profile.args, ...(params.args ?? []), "--name", name];
+        await runner(["agent", "start", name, "--kind", "pi", "--pane", paneId, "--timeout", "120000", "--", ...workerArgs], { signal, timeoutMs: 125_000 });
         if (params.spaceName && workspaceId) await runner(["workspace", "rename", workspaceId, params.spaceName], { signal, timeoutMs: 10_000 });
         if (tabId && params.tabName) await runner(["tab", "rename", tabId, params.tabName], { signal, timeoutMs: 10_000 });
       } catch (error) {
@@ -571,11 +581,12 @@ export function createHerdmeshExtension(
       const parentTarget = process.env.HERDR_PANE_ID;
       const coordination = parentTarget ? `${parentTarget}${parent ? ` (${parent})` : ""}` : "none";
       const deadline = operation.deadlineAt ? `Deadline: ${operation.deadlineAt}\n` : "";
-      const prompt = `${profile.prompt}Task: ${params.task}\nParent: ${coordination}\nOperation ID: ${operation.operationId}\n${deadline}Send only to report a blocker, using herd_send.\nOutcome contract: finish with outcome; files; checks; risks.`;
+      const marker = operationMarker(operation.operationId);
+      const prompt = `${profile.prompt}Task: ${params.task}\nParent: ${coordination}\nOperation ID: ${operation.operationId}\n${deadline}Your Pi/intercom session name is ${name}. For direct peer coordination, use intercom list then intercom send/ask with the peer's explicit name or id; do not route routine peer traffic through the parent. Use herd_send only to report a blocker to the parent.\nOutcome contract: finish with outcome; files; checks; risks.\n${marker}`;
       // Register the waiter before starting supervision so a very fast worker
       // cannot notify the parent before the inline wait claims its result.
       if (params.wait) waiters.set(operation.operationId, (waiters.get(operation.operationId) ?? 0) + 1);
-      supervisePrompt(item, prompt, params.task);
+      supervisePrompt(item, prompt, marker);
       if (params.wait) {
         try {
           const [result] = await waitForMany([operation.operationId], params.timeoutMs, signal, ctx, onUpdate, true);
@@ -607,7 +618,8 @@ export function createHerdmeshExtension(
         } else {
           operation = createOperation("send", params.message, new Date().toISOString(), params.timeoutMs);
           renderedAgent = patchAgent(ctx.cwd, agent.id, { state: "working", activeOperation: operation });
-          if (renderedAgent) supervisePrompt(renderedAgent, params.message, params.message);
+          const marker = operationMarker(operation.operationId);
+          if (renderedAgent) supervisePrompt(renderedAgent, `${params.message}\n\n${marker}`, marker);
         }
       } else {
         await runner(["agent", "prompt", params.target, params.message], { signal, timeoutMs: 15_000 });
@@ -627,8 +639,10 @@ export function createHerdmeshExtension(
         throw new Error(`${params.target} is already working; herd_ask cannot safely associate a reply. Use herd_send or wait for it to settle.`);
       }
       onUpdate?.(textResult(`Waiting for ${params.target}…`, { action: "ask" }));
-      await runner(["agent", "prompt", params.target, params.message, "--wait", "--until", "idle", "--until", "done", "--until", "blocked", "--timeout", String(timeout)], { signal, timeoutMs: timeout + 5_000 });
-      const raw = await readAgent(runner, params.target, params.message);
+      const marker = operationMarker(randomUUID());
+      const wireMessage = `${params.message}\n\n${marker}`;
+      await runner(["agent", "prompt", params.target, wireMessage, "--wait", "--until", "idle", "--until", "done", "--until", "blocked", "--timeout", String(timeout)], { signal, timeoutMs: timeout + 5_000 });
+      const raw = await readAgent(runner, params.target, marker, COMPLETION_LINES);
       const agent = readRegistry(ctx.cwd).find((entry) => entry.name === params.target || entry.paneId === params.target);
       const currentLive = (await liveAgents(runner, signal)).find((entry) => matchesLive(entry, params.target));
       const state = managedState(currentLive?.agent_status, agent?.persistent ?? false);
@@ -732,32 +746,40 @@ export function createHerdmeshExtension(
   });
 
   pi.registerTool({
-    name: "herd_resume", label: "Resume Herdr agent", description: "Send a correlated follow-up task to a persistent or blocked worker, optionally waiting inline.",
+    name: "herd_resume", label: "Resume Herdr agent", description: "Start a correlated follow-up operation on a managed persistent or blocked worker, optionally waiting inline.",
     parameters: Type.Object({ target: AgentId, task: Type.String({ minLength: 1, maxLength: MAX_INPUT_CHARS }), wait: Type.Optional(Type.Boolean()), timeoutMs: Type.Optional(Type.Number({ minimum: 1000, maximum: DAY_MS })) }),
     async execute(_id, params, signal, onUpdate, ctx) {
       const agent = readRegistry(ctx.cwd).find((entry) => entry.name === params.target || entry.paneId === params.target);
+      if (!agent) throw new Error(`Managed agent '${params.target}' not found; herd_resume only resumes workers owned by this session.`);
+      if (!agent.persistent && agent.state !== "blocked") {
+        throw new Error(`${params.target} is ephemeral and cannot be resumed after settlement; spawn it with persistent: true.`);
+      }
       const before = (await liveAgents(runner, signal)).find((entry) => matchesLive(entry, params.target));
-      if (before?.agent_status === "working") {
+      if (!before) throw new Error(`Herdr agent '${params.target}' is not live`);
+      if (before.agent_status === "working") {
         throw new Error(`${params.target} is already working. Use herd_send to steer it or wait before resuming.`);
       }
-      if (params.wait) {
-        const timeout = params.timeoutMs ?? 120_000;
-        onUpdate?.(textResult(`Waiting for ${params.target}…`, { action: "resume", agent }));
-        await runner(["agent", "prompt", params.target, params.task, "--wait", "--until", "idle", "--until", "done", "--until", "blocked", "--timeout", String(timeout)], { signal, timeoutMs: timeout + 5_000 });
-        const raw = await readAgent(runner, params.target, params.task);
-        const currentLive = (await liveAgents(runner, signal)).find((entry) => matchesLive(entry, params.target));
-        const state = managedState(currentLive?.agent_status, agent?.persistent ?? false);
-        const report = parseCompletionReport(raw, { outcome: state === "blocked" ? "blocked" : "completed" });
-        await applyInlineState(ctx.cwd, agent, state);
-        return textResult(raw, { action: "resume", agent: agent ? { ...agent, state } : undefined, report });
-      }
+
       const operation = createOperation("resume", params.task, new Date().toISOString(), params.timeoutMs);
-      let renderedAgent: ManagedAgent | undefined;
-      if (agent) {
-        renderedAgent = patchAgent(ctx.cwd, agent.id, { state: "working", activeOperation: operation });
-        if (renderedAgent) supervisePrompt(renderedAgent, params.task, params.task);
-      } else await runner(["agent", "prompt", params.target, params.task], { signal, timeoutMs: 15_000 });
-      return textResult(`Follow-up sent to ${params.target}.`, { action: "resume", agent: renderedAgent ?? (agent ? { ...agent, state: "working", activeOperation: operation } : undefined), operation });
+      const renderedAgent = patchAgent(ctx.cwd, agent.id, { state: "working", activeOperation: operation });
+      if (!renderedAgent) throw new Error(`Managed agent '${params.target}' disappeared before resume`);
+      const marker = operationMarker(operation.operationId);
+      const wireTask = correlatedPrompt(params.task, operation.operationId);
+
+      if (params.wait) waiters.set(operation.operationId, (waiters.get(operation.operationId) ?? 0) + 1);
+      supervisePrompt(renderedAgent, wireTask, marker);
+      if (params.wait) {
+        try {
+          onUpdate?.(textResult(`Waiting for ${params.target}…`, { action: "resume", agent: renderedAgent, operation }));
+          const [result] = await waitForMany([operation.operationId], params.timeoutMs ?? 120_000, signal, ctx, onUpdate, true);
+          const current = readRegistry(ctx.cwd).find((entry) => entry.id === agent.id);
+          return textResult(result.report.raw, { action: "resume", agent: current ?? renderedAgent, operation: result.operation, report: result.report });
+        } finally {
+          const count = (waiters.get(operation.operationId) ?? 1) - 1;
+          if (count > 0) waiters.set(operation.operationId, count); else waiters.delete(operation.operationId);
+        }
+      }
+      return textResult(`Follow-up sent to ${params.target} (operationId ${operation.operationId}).`, { action: "resume", agent: renderedAgent, operation });
     },
     renderCall(args, theme) { return renderCall("resume", args.target, theme); }, renderResult,
   });

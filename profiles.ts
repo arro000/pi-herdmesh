@@ -75,7 +75,9 @@ export function loadProfile(cwd: string, name?: string): AgentProfile | undefine
   if (!file) {
     const searched = profileDirectories(cwd);
     const locations = searched.length > 0 ? searched.join(" or ") : ".pi/agents or .agents/agents";
-    throw new Error(`Unknown agent profile '${name}'. Expected ${name}.md in ${locations}`);
+    const available = [...files.keys()].sort();
+    const suffix = available.length > 0 ? ` Available profiles: ${available.join(", ")}.` : " No profiles are available.";
+    throw new Error(`Unknown agent profile '${name}'. Expected ${name}.md in ${locations}.${suffix} Omit agent to use Pi defaults; there is no implicit 'default' profile.`);
   }
   const stat = fs.statSync(file);
   if (stat.size > MAX_PROFILE_BYTES) throw new Error(`Agent profile '${name}' exceeds 16 KB`);

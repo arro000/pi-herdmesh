@@ -71,5 +71,6 @@ const scout = loadProfile(nested, "scout");
 assert.equal(scout?.prompt, "[ROLE: scout]\nPrimary role\n\n");
 assert.deepEqual(scout?.args, ["--model", "test/model", "--thinking", "low"]);
 assert.throws(() => loadProfile(nested, "../scout"), /Invalid agent profile name/);
+assert.throws(() => loadProfile(nested, "default"), /Available profiles: invalid, reviewer, scout.*Omit agent to use Pi defaults.*no implicit 'default'/);
 assert.throws(() => loadProfile(nested, "invalid"), /Invalid thinking level/);
 console.log("pi-herdmesh tests: ok");
