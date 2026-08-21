@@ -17,6 +17,7 @@ class FakeHerdr {
     this.closedPanes = [];
     this.nextPane = 1;
     this.failStart = false;
+    this.readDelayMs = 0;
   }
 
   async run(args, options = {}) {
@@ -37,7 +38,10 @@ class FakeHerdr {
       return { ok: true };
     }
     if (args[0] === "agent" && args[1] === "list") return { agents: [...this.live.values()] };
-    if (args[0] === "agent" && args[1] === "read") return this.output.get(args[2]) ?? "";
+    if (args[0] === "agent" && args[1] === "read") {
+      if (this.readDelayMs) await new Promise((resolve) => setTimeout(resolve, this.readDelayMs));
+      return this.output.get(args[2]) ?? "";
+    }
     if (args[0] === "agent" && args[1] === "wait") return { ok: true };
     if (args[0] === "agent" && args[1] === "send-keys") return { ok: true };
     if (args[0] === "pane" && args[1] === "close") {
@@ -306,6 +310,16 @@ test("worker timeout persists failure and cleans an ephemeral worker", async () 
   await waitFor(() => readResults(cwd)[0]?.outcome === "failed" && readRegistry(cwd).length === 0);
   assert.equal(readResults(cwd)[0].report.raw, "Worker operation timeout");
   assert.ok(herdr.closedPanes.includes(spawned.details.agent.paneId));
+}));
+
+test("completion before deadline that settles after it is failed", async () => withHarness(async ({ cwd, herdr, pi, execute }) => {
+  const spawned = await execute("herd_spawn", { task: "late settlement", timeoutMs: 1_000 });
+  herdr.readDelayMs = 250;
+  await new Promise((resolve) => setTimeout(resolve, 850));
+  herdr.complete(spawnedName(spawned), "idle", completionRaw());
+  await waitFor(() => readResults(cwd)[0]?.outcome === "failed" && readRegistry(cwd).length === 0);
+  assert.equal(readResults(cwd)[0].report.raw, "Worker operation timeout");
+  assert.equal(pi.messages[0].message.customType, "herdmesh_failed");
 }));
 
 test("interrupt persists an interrupted result", async () => withHarness(async ({ cwd, execute }) => {

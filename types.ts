@@ -23,6 +23,8 @@ export interface ManagedAgent {
   completedAt?: string;
   lastError?: string;
   sessionId?: string;
+  contextMode?: "fresh" | "fork";
+  sessionFile?: string;
   /** Latest operation is retained for correlation and reload recovery. Legacy entries may omit it. */
   activeOperation?: AgentOperation;
   completionReport?: CompletionReport;

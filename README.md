@@ -66,7 +66,11 @@ Examples:
 { "target": "worker-name", "lines": 20 }
 ```
 
-Use `herd_wait` with `operationId` and an optional `timeoutMs` when completion is required; use `herd_result` for stored output and `herd_peek` for live diagnostics. Automatic completion messages are compact, while expanded details and `herd_result` retain the full report.
+Use `herd_wait` with `operationId` and an optional `timeoutMs` when completion is required. Per attendere più worker nello stesso turno, passa `operationIds` o `targets`: il tool ritorna solo quando tutti hanno un risultato terminale (oppure va in timeout senza interromperli). `herd_result` legge un risultato già salvato e `herd_peek` mostra i diagnostici live.
+
+`herd_spawn` accetta `wait: true` per associare l'attesa al turno di spawn, senza dover lanciare un secondo tool. Per creare più worker con una sola chiamata, usa `workers`, così ogni elemento può avere proprietà indipendenti (`persistent`, `agent`/profilo, `context`, `timeoutMs`, `cwd`, ecc.): `{"workers":[{"task":"analizza API","name":"api","persistent":true,"context":"fork"},{"task":"scrivi test","name":"tests","persistent":false,"agent":"test-profile"}]}`. `tasks` resta una scorciatoia quando le proprietà sono condivise. L'attesa è opt-in, attende indefinitamente per default e riporta progresso (`n/m completati`); `timeoutMs` è solo un limite esplicito di sicurezza.
+
+La TUI mostra ogni agente in un riquadro, stato, modalità e timer trascorso; usa la vista espansa per ruolo, pane e task. I timer sono informativi e il timeout di attesa è distinto dal deadline del worker. Automatic completion messages are compact, while expanded details and `herd_result` retain the full report.
 
 To retain a worker, the caller must explicitly pass:
 
