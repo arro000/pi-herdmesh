@@ -3,10 +3,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadProfile, profileNames } from "./herdmesh/profiles.ts";
-import { MAX_REGISTRY_ENTRIES, REGISTRY_SCHEMA_VERSION, migrateRegistry, patchAgent, readRegistry, releaseSend, removeAgent, reserveInterrupt, reserveSend, updateAgent, updateRegistry, writeRegistry, registryPath } from "./herdmesh/registry.ts";
-import { activateOperation, correlatesOperation, createOperation, parseCompletionReport, terminalOperation } from "./herdmesh/lifecycle.ts";
-import { clipUtf8, serializeModelText, utf8Bytes } from "./herdmesh/output-bounds.ts";
+import { loadProfile, profileNames } from "./profiles.ts";
+import { MAX_REGISTRY_ENTRIES, REGISTRY_SCHEMA_VERSION, migrateRegistry, patchAgent, readRegistry, releaseSend, removeAgent, reserveInterrupt, reserveSend, updateAgent, updateRegistry, writeRegistry, registryPath } from "./registry.ts";
+import { activateOperation, correlatesOperation, createOperation, parseCompletionReport, terminalOperation } from "./lifecycle.ts";
+import { clipUtf8, serializeModelText, utf8Bytes } from "./output-bounds.ts";
 
 assert.equal(utf8Bytes("abc"), 3);
 assert.equal(utf8Bytes("😀"), 4);
@@ -17,7 +17,7 @@ assert.equal(serializeModelText({ value: "ok" }, 100), '{\n  "value": "ok"\n}');
 assert.ok(utf8Bytes(serializeModelText({ value: "😀".repeat(100) }, 20)) <= 20);
 
 // Keep the published skill discoverable, compact, and operationally complete.
-const packageRoot = path.dirname(fileURLToPath(import.meta.url));
+const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const packageJson = JSON.parse(fs.readFileSync(path.join(packageRoot, "package.json"), "utf8"));
 assert.ok(Array.isArray(packageJson.pi?.skills), "package must declare skill discovery");
 assert.ok(packageJson.pi.skills.includes("./skills"), "package skill path must be ./skills");

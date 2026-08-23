@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { atomicWriteFile, MAX_RUNTIME_FILE_BYTES, readRegularFile, safeUnlinkRegularFile, withFileLock } from "./herdmesh/durable-store.ts";
+import { atomicWriteFile, MAX_RUNTIME_FILE_BYTES, readRegularFile, safeUnlinkRegularFile, withFileLock } from "./durable-store.ts";
 
 test("atomicWriteFile replaces an existing file and leaves no temporary files", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-herdmesh-durable-"));

@@ -3,11 +3,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { normalizeLiveState, reconcileAgentState } from "./herdmesh/agent-state.ts";
-import { parseCompletionReport } from "./herdmesh/lifecycle.ts";
-import { clipUtf8, modelToolResultBytes, serializeModelText, utf8Bytes } from "./herdmesh/output-bounds.ts";
-import { readRegistry, registryPath } from "./herdmesh/registry.ts";
-import { readResults, resultStorePath } from "./herdmesh/result-store.ts";
+import { normalizeLiveState, reconcileAgentState } from "./agent-state.ts";
+import { parseCompletionReport } from "./lifecycle.ts";
+import { clipUtf8, modelToolResultBytes, serializeModelText, utf8Bytes } from "./output-bounds.ts";
+import { readRegistry, registryPath } from "./registry.ts";
+import { readResults, resultStorePath } from "./result-store.ts";
 
 // A tiny fixed-seed generator keeps these broad checks reproducible without a
 // property-testing dependency. All generated strings contain complete code

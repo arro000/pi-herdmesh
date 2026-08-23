@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createOperation, activateOperation, parseCompletionReport, terminalOperation } from "./herdmesh/lifecycle.ts";
+import { createOperation, activateOperation, parseCompletionReport, terminalOperation } from "./lifecycle.ts";
 
 // This suite deliberately avoids Pi, Herdr, and model calls. It drives the
 // lifecycle contract with deterministic await-boundary failures, so CI gets

@@ -29,6 +29,8 @@
     "index.ts",
     "herdmesh",
     "intercom",
+    "!herdmesh/**/*.test.mjs",
+    "!herdmesh/test.mjs",
     "!intercom/**/*.test.ts",
     "!intercom/test/**",
     "!intercom/test-runner.mjs",
@@ -41,7 +43,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "test": "tsx test.mjs && tsx agent-state.test.mjs && tsx output-bounds.test.mjs && tsx herdr.test.mjs && tsx durable-store.test.mjs && tsx result-store.test.mjs && tsx diagnostics.test.mjs && tsx --test lifecycle-output-fuzz.test.mjs && tsx --test soak-fault.test.mjs && tsx --test lifecycle.e2e.test.mjs && npm run test:intercom",
+    "test": "tsx herdmesh/test.mjs && tsx herdmesh/agent-state.test.mjs && tsx herdmesh/output-bounds.test.mjs && tsx herdmesh/herdr.test.mjs && tsx herdmesh/durable-store.test.mjs && tsx herdmesh/result-store.test.mjs && tsx herdmesh/diagnostics.test.mjs && tsx --test herdmesh/lifecycle-output-fuzz.test.mjs && tsx --test herdmesh/soak-fault.test.mjs && tsx --test herdmesh/lifecycle.e2e.test.mjs && npm run test:intercom",
     "test:intercom": "node intercom/test-runner.mjs",
     "test:coverage": "c8 --all --check-coverage --lines=75 --statements=75 --branches=75 --functions=80 --include='*.ts' --include='intercom/**/*.ts' --exclude='**/*.test.ts' --exclude='node_modules/**' --reporter=text --reporter=json-summary npm test",
     "check:load": "pi -e ./index.ts --list-models",

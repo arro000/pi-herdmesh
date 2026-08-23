@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { commitResult, findResult, migrateResultStore, readResults, RESULT_STORE_SCHEMA_VERSION, resultStorePath, transitionDelivery } from "./herdmesh/result-store.ts";
+import { commitResult, findResult, migrateResultStore, readResults, RESULT_STORE_SCHEMA_VERSION, resultStorePath, transitionDelivery } from "./result-store.ts";
 
 const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "herd-results-"));
 const operation = { operationId: "op-1", kind: "spawn", prompt: "x", task: "x", startedAt: new Date().toISOString(), status: "completed" };

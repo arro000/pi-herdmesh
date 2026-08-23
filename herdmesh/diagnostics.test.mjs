@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { collectDiagnostics, formatDiagnostics, MAX_DIAGNOSTICS_BYTES } from "./herdmesh/diagnostics.ts";
-import { writeRegistry, registryPath } from "./herdmesh/registry.ts";
-import { commitResult, resultStorePath } from "./herdmesh/result-store.ts";
-import { createOperation, terminalOperation } from "./herdmesh/lifecycle.ts";
+import { collectDiagnostics, formatDiagnostics, MAX_DIAGNOSTICS_BYTES } from "./diagnostics.ts";
+import { writeRegistry, registryPath } from "./registry.ts";
+import { commitResult, resultStorePath } from "./result-store.ts";
+import { createOperation, terminalOperation } from "./lifecycle.ts";
 
 const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "herdmesh-diagnostics-"));
 const now = Date.now();
