@@ -16,6 +16,10 @@ interface LockOwner { token?: unknown; pid?: unknown }
 const NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
 const DIRECTORY = fs.constants.O_DIRECTORY ?? 0;
 const PATH_REFUSAL = "ERR_UNSAFE_RUNTIME_PATH";
+const RESOURCE_LIMIT = "ERR_RUNTIME_FILE_TOO_LARGE";
+/** Hard ceiling for any durable runtime file read, including corrupt input. */
+export const MAX_RUNTIME_FILE_BYTES = 4 * 1024 * 1024;
+const RUNTIME_READ_CHUNK_BYTES = 64 * 1024;
 
 function refusePath(message: string): never {
   const error = new Error(message);
@@ -118,7 +122,32 @@ export function readRegularFile(file: string, encoding: BufferEncoding = "utf8")
     descriptor = fs.openSync(file, fs.constants.O_RDONLY | NOFOLLOW);
     const stat = fs.fstatSync(descriptor);
     if (!stat.isFile()) refusePath(`Refusing to read non-regular runtime file '${path.resolve(file)}'`);
-    return fs.readFileSync(descriptor, encoding);
+    if (stat.size > MAX_RUNTIME_FILE_BYTES) {
+      const error = new Error(`Refusing to read oversized runtime file '${path.resolve(file)}' (${stat.size} > ${MAX_RUNTIME_FILE_BYTES} bytes)`);
+      (error as NodeJS.ErrnoException).code = RESOURCE_LIMIT;
+      throw error;
+    }
+    // Read in bounded chunks rather than allocating the maximum for every
+    // tiny lock/state file. A file that grows after fstat is still detected.
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let firstRead = true;
+    while (true) {
+      const remaining = MAX_RUNTIME_FILE_BYTES + 1 - Math.min(total, MAX_RUNTIME_FILE_BYTES + 1);
+      const requested = firstRead ? Math.min(RUNTIME_READ_CHUNK_BYTES, Math.max(1, stat.size + 1)) : Math.min(RUNTIME_READ_CHUNK_BYTES, remaining);
+      firstRead = false;
+      const chunk = Buffer.allocUnsafe(requested);
+      const count = fs.readSync(descriptor, chunk, 0, chunk.length, null);
+      if (count === 0) break;
+      chunks.push(chunk.subarray(0, count));
+      total += count;
+      if (total > MAX_RUNTIME_FILE_BYTES) {
+        const error = new Error(`Refusing to read oversized runtime file '${path.resolve(file)}' (> ${MAX_RUNTIME_FILE_BYTES} bytes)`);
+        (error as NodeJS.ErrnoException).code = RESOURCE_LIMIT;
+        throw error;
+      }
+    }
+    return Buffer.concat(chunks, total).toString(encoding);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ELOOP") {
       refusePath(`Refusing to read symlink runtime file '${path.resolve(file)}'`);

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { atomicWriteFile, readRegularFile, safeUnlinkRegularFile, withFileLock } from "./durable-store.ts";
+import { atomicWriteFile, MAX_RUNTIME_FILE_BYTES, readRegularFile, safeUnlinkRegularFile, withFileLock } from "./durable-store.ts";
 
 test("atomicWriteFile replaces an existing file and leaves no temporary files", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-herdmesh-durable-"));
@@ -29,6 +29,19 @@ test("atomicWriteFile uses the Windows replacement path and skips chmod", () => 
     // the renamed file (the mode supplied at creation is retained).
     assert.equal(fs.statSync(file).mode & 0o777, 0o644);
     assert.deepEqual(fs.readdirSync(root), ["state.json"]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("readRegularFile rejects oversized files before unbounded allocation", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-herdmesh-durable-"));
+  const file = path.join(root, "state.json");
+  try {
+    fs.writeFileSync(file, Buffer.alloc(MAX_RUNTIME_FILE_BYTES + 1, 0x78));
+    assert.throws(() => readRegularFile(file), /oversized runtime file/);
+    fs.writeFileSync(file, "ok");
+    assert.equal(readRegularFile(file), "ok");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
