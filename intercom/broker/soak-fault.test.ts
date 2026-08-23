@@ -44,7 +44,7 @@ function sleep(ms: number): Promise<void> {
 }
 
 test("model-free reconnect, receipt burst, and await-boundary soak", { concurrency: false, timeout: timeoutMs, skip: process.platform === "win32" }, async () => {
-  const agentDir = mkdtempSync(path.join(tmpdir(), "pi-intercom-soak-"));
+  const agentDir = mkdtempSync(path.join(tmpdir(), "pi-herdmesh-soak-"));
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   const previousInterval = process.env.PI_INTERCOM_LIVENESS_INTERVAL_MS;
   const previousTimeout = process.env.PI_INTERCOM_LIVENESS_TIMEOUT_MS;

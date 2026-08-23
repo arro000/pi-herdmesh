@@ -173,7 +173,7 @@ test("contact_supervisor is conditional and suppressed when the native superviso
 });
 
 test("contact_supervisor keeps an oversized reply within model-visible bounds", { concurrency: false, timeout: 30_000 }, async () => {
-  const agentDir = mkdtempSync(path.join(tmpdir(), "pi-intercom-contact-bounds-"));
+  const agentDir = mkdtempSync(path.join(tmpdir(), "pi-herdmesh-contact-bounds-"));
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   const metadataKeys = [
     "PI_SUBAGENT_ORCHESTRATOR_TARGET",
@@ -237,8 +237,8 @@ test("contact_supervisor keeps an oversized reply within model-visible bounds", 
 });
 
 test("managed worker startup steers queued mail until the Herd task starts", { concurrency: false, timeout: 30_000 }, async () => {
-  const agentDir = mkdtempSync(path.join(tmpdir(), "pi-intercom-managed-startup-"));
-  const cwd = mkdtempSync(path.join(tmpdir(), "pi-intercom-managed-cwd-"));
+  const agentDir = mkdtempSync(path.join(tmpdir(), "pi-herdmesh-managed-startup-"));
+  const cwd = mkdtempSync(path.join(tmpdir(), "pi-herdmesh-managed-cwd-"));
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   const previousPaneId = process.env.HERDR_PANE_ID;
   process.env.PI_CODING_AGENT_DIR = agentDir;
@@ -289,7 +289,7 @@ test("managed worker startup steers queued mail until the Herd task starts", { c
 
 /** Directly exercises the public intercom handler switch against a real broker. */
 test("intercom handler actions expose concise outbound metadata and validation errors", { concurrency: false, timeout: 30_000 }, async () => {
-  const agentDir = mkdtempSync(path.join(tmpdir(), "pi-intercom-handler-"));
+  const agentDir = mkdtempSync(path.join(tmpdir(), "pi-herdmesh-handler-"));
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = agentDir;
   const broker = await startBroker(agentDir);
@@ -460,7 +460,7 @@ test("intercom handler actions expose concise outbound metadata and validation e
 });
 
 test("session shutdown is terminal and stale lifecycle events do not reconnect or touch the UI", { concurrency: false, timeout: 30_000 }, async () => {
-  const agentDir = mkdtempSync(path.join(tmpdir(), "pi-intercom-shutdown-"));
+  const agentDir = mkdtempSync(path.join(tmpdir(), "pi-herdmesh-shutdown-"));
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   const previousSessionId = process.env.PI_INTERCOM_SESSION_ID;
   process.env.PI_CODING_AGENT_DIR = agentDir;
@@ -495,7 +495,7 @@ test("session shutdown is terminal and stale lifecycle events do not reconnect o
 });
 
 test("non-UI busy sessions refuse inbound work and UI commands remain safe at the boundary", { concurrency: false, timeout: 30_000 }, async () => {
-  const agentDir = mkdtempSync(path.join(tmpdir(), "pi-intercom-boundaries-"));
+  const agentDir = mkdtempSync(path.join(tmpdir(), "pi-herdmesh-boundaries-"));
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = agentDir;
   const broker = await startBroker(agentDir);
@@ -569,7 +569,7 @@ test("non-UI busy sessions refuse inbound work and UI commands remain safe at th
 });
 
 test("contact_supervisor surfaces deterministic timeout and cancellation failures", { concurrency: false, timeout: 30_000 }, async () => {
-  const agentDir = mkdtempSync(path.join(tmpdir(), "pi-intercom-supervisor-failures-"));
+  const agentDir = mkdtempSync(path.join(tmpdir(), "pi-herdmesh-supervisor-failures-"));
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   const keys = ["PI_SUBAGENT_ORCHESTRATOR_TARGET", "PI_SUBAGENT_RUN_ID", "PI_SUBAGENT_CHILD_AGENT", "PI_SUBAGENT_CHILD_INDEX", "PI_INTERCOM_ASK_TIMEOUT_MS"] as const;
   const previous = new Map(keys.map((key) => [key, process.env[key]]));

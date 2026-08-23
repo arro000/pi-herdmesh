@@ -81,7 +81,7 @@ async function stopBroker(broker: ChildProcessWithoutNullStreams): Promise<void>
 }
 
 test("extension bus negotiates, routes, elects an owner, and persists state", { concurrency: false, timeout: 30_000 }, async () => {
-  const agentDir = mkdtempSync(path.join(tmpdir(), "pi-intercom-extension-"));
+  const agentDir = mkdtempSync(path.join(tmpdir(), "pi-herdmesh-extension-"));
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = agentDir;
   const broker = await startBroker(agentDir);
@@ -340,7 +340,7 @@ test("extension bus negotiates, routes, elects an owner, and persists state", { 
 });
 
 test("extension state compare-and-swap rejects stale and invalid revisions", () => {
-  const runtimeDir = mkdtempSync(path.join(tmpdir(), "pi-intercom-state-cas-"));
+  const runtimeDir = mkdtempSync(path.join(tmpdir(), "pi-herdmesh-state-cas-"));
   try {
     const manager = new ExtensionStateManager(runtimeDir);
     assert.deepEqual(manager.commitState("test/v1", 0, { version: 1 }), { committed: true, revision: 1 });
@@ -374,7 +374,7 @@ test("extension state compare-and-swap rejects stale and invalid revisions", () 
 });
 
 test("extension state cache stays bounded and reloads evicted namespaces", () => {
-  const runtimeDir = mkdtempSync(path.join(tmpdir(), "pi-intercom-state-cache-bound-"));
+  const runtimeDir = mkdtempSync(path.join(tmpdir(), "pi-herdmesh-state-cache-bound-"));
   try {
     const manager = new ExtensionStateManager(runtimeDir);
     for (let index = 0; index < MAX_CACHED_EXTENSION_STATES + 32; index++) {
@@ -391,7 +391,7 @@ test("extension state cache stays bounded and reloads evicted namespaces", () =>
 });
 
 test("extension state cache prunes idle entries and validates namespaces", () => {
-  const runtimeDir = mkdtempSync(path.join(tmpdir(), "pi-intercom-state-cache-retention-"));
+  const runtimeDir = mkdtempSync(path.join(tmpdir(), "pi-herdmesh-state-cache-retention-"));
   const originalNow = Date.now;
   let now = 1_000_000;
   Date.now = () => now;
@@ -414,8 +414,8 @@ test("extension state cache prunes idle entries and validates namespaces", () =>
 });
 
 test("extension state rejects symlink artifacts", { skip: process.platform === "win32" }, () => {
-  const root = mkdtempSync(path.join(tmpdir(), "pi-intercom-extension-state-"));
-  const outside = mkdtempSync(path.join(tmpdir(), "pi-intercom-extension-outside-"));
+  const root = mkdtempSync(path.join(tmpdir(), "pi-herdmesh-extension-state-"));
+  const outside = mkdtempSync(path.join(tmpdir(), "pi-herdmesh-extension-outside-"));
   const namespace = "test/v1";
   const manager = new ExtensionStateManager(root);
   const stateDir = path.join(root, "extension-state");
@@ -432,7 +432,7 @@ test("extension state rejects symlink artifacts", { skip: process.platform === "
 });
 
 test("extension state falls back to a valid backup", () => {
-  const runtimeDir = mkdtempSync(path.join(tmpdir(), "pi-intercom-state-"));
+  const runtimeDir = mkdtempSync(path.join(tmpdir(), "pi-herdmesh-state-"));
   try {
     const manager = new ExtensionStateManager(runtimeDir);
     assert.equal(manager.commitState("test/v1", 0, { version: 1 }).committed, true);

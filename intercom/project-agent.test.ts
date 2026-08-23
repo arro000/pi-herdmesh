@@ -35,7 +35,7 @@ test("cwd targeting rejects ambiguous, duplicate-name, and ID-prefix matches", (
 });
 
 test("project pane Herdr output stays bounded while retaining trailing JSON", async () => {
-  const cwd = mkdtempSync(path.join(tmpdir(), "pi-intercom-project-output-"));
+  const cwd = mkdtempSync(path.join(tmpdir(), "pi-herdmesh-project-output-"));
   const herdr = path.join(cwd, "fake-herdr");
   writeFileSync(herdr, `#!/bin/sh
 if [ "$1" = "--version" ]; then
@@ -61,7 +61,7 @@ esac
 });
 
 test("project pane launch is mockable and cleanup closes the pane without a GUI", async () => {
-  const cwd = mkdtempSync(path.join(tmpdir(), "pi-intercom-project-agent-"));
+  const cwd = mkdtempSync(path.join(tmpdir(), "pi-herdmesh-project-agent-"));
   const calls: string[][] = [];
   const client: HerdrClient = {
     async run<T>(args: string[]) {
@@ -131,7 +131,7 @@ test("project-session readiness waits for a new matching session and honors abor
 });
 
 test("project pane launch reports validation, unsupported, split, and start failures", async () => {
-  const cwd = mkdtempSync(path.join(tmpdir(), "pi-intercom-project-errors-"));
+  const cwd = mkdtempSync(path.join(tmpdir(), "pi-herdmesh-project-errors-"));
   const run = async (responses: Record<string, any>, options: { signal?: AbortSignal } = {}) => {
     const calls: string[][] = [];
     const client: HerdrClient = {
@@ -184,7 +184,7 @@ test("project pane validates filesystem targets and pre-aborted signals without 
     },
   };
   await assert.rejects(openProjectPane({ cwd: "/path/that/does/not/exist", client }), /ENOENT|no such file/i);
-  const cwd = mkdtempSync(path.join(tmpdir(), "pi-intercom-project-abort-"));
+  const cwd = mkdtempSync(path.join(tmpdir(), "pi-herdmesh-project-abort-"));
   try {
     await assert.rejects(openProjectPane({ cwd, client, signal: controller.signal }), /Cancelled|TIMEOUT|aborted/i);
   } finally {

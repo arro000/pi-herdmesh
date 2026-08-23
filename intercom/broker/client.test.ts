@@ -72,7 +72,7 @@ test("malformed extension broker messages are rejected", () => {
 });
 
 test("connect rejects and cleans up when no broker is listening", async () => {
-  const agentDir = mkdtempSync(path.join(tmpdir(), "pi-intercom-client-connect-"));
+  const agentDir = mkdtempSync(path.join(tmpdir(), "pi-herdmesh-client-connect-"));
   const previous = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = agentDir;
   const client = new IntercomClient();

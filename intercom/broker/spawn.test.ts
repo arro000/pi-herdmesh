@@ -17,7 +17,7 @@ import {
   getWindowsHiddenLauncherPath,
   isBrokerHealthOkMessage,
 } from "./spawn.ts";
-import { INTERCOM_BROKER_REVISION } from "./paths.ts";
+import { INTERCOM_BROKER_REVISION, INTERCOM_PROTOCOL_NAME } from "./paths.ts";
 
 test("readBrokerProcessArgv rejects an oversized procfs command line", { skip: process.platform !== "linux" }, () => {
   const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 5000)", ...Array.from({ length: 16 }, () => "x".repeat(80 * 1024))], { stdio: "ignore" });
@@ -40,10 +40,10 @@ test("getTsxCliPath resolves tsx cli via module resolution", () => {
 });
 
 test("getTsxCliPath falls back to a flat sibling tsx install", () => {
-  const storeDir = mkdtempSync(path.join(tmpdir(), "pi-intercom-store-"));
+  const storeDir = mkdtempSync(path.join(tmpdir(), "pi-herdmesh-store-"));
 
   try {
-    const extensionDir = path.join(storeDir, "node_modules", "pi-intercom");
+    const extensionDir = path.join(storeDir, "node_modules", "pi-herdmesh");
     const cliPath = path.join(storeDir, "node_modules", "tsx", "dist", "cli.mjs");
     mkdirSync(extensionDir, { recursive: true });
     mkdirSync(path.dirname(cliPath), { recursive: true });
@@ -56,10 +56,10 @@ test("getTsxCliPath falls back to a flat sibling tsx install", () => {
 });
 
 test("getTsxCliPath keeps the nested fallback when no sibling tsx cli exists", () => {
-  const storeDir = mkdtempSync(path.join(tmpdir(), "pi-intercom-store-"));
+  const storeDir = mkdtempSync(path.join(tmpdir(), "pi-herdmesh-store-"));
 
   try {
-    const extensionDir = path.join(storeDir, "pi-intercom");
+    const extensionDir = path.join(storeDir, "pi-herdmesh");
     mkdirSync(extensionDir, { recursive: true });
 
     assert.equal(
@@ -118,7 +118,7 @@ test("getWindowsHiddenLauncherScript runs the broker command without showing a c
 });
 
 test("getBrokerLaunchSpec uses wscript launcher on Windows without writing files", () => {
-  const intercomDir = mkdtempSync(path.join(tmpdir(), "pi-intercom-"));
+  const intercomDir = mkdtempSync(path.join(tmpdir(), "pi-herdmesh-"));
 
   try {
     const spec = getBrokerLaunchSpec(
@@ -143,7 +143,7 @@ test("getBrokerLaunchSpec uses wscript launcher on Windows without writing files
 });
 
 test("getBrokerLaunchSpec falls back to PATH node for a standalone Pi executable on Windows", () => {
-  const intercomDir = mkdtempSync(path.join(tmpdir(), "pi-intercom-"));
+  const intercomDir = mkdtempSync(path.join(tmpdir(), "pi-herdmesh-"));
 
   try {
     const spec = getBrokerLaunchSpec(
@@ -163,7 +163,7 @@ test("getBrokerLaunchSpec falls back to PATH node for a standalone Pi executable
 });
 
 test("getBrokerLaunchSpec uses custom broker command on Windows", () => {
-  const intercomDir = mkdtempSync(path.join(tmpdir(), "pi-intercom-"));
+  const intercomDir = mkdtempSync(path.join(tmpdir(), "pi-herdmesh-"));
 
   try {
     const spec = getBrokerLaunchSpec("C:/repo/broker.ts", "bun", ["--smol"], "C:/repo", "win32", intercomDir, "C:/Program Files/nodejs/node.exe");
@@ -241,8 +241,8 @@ test("getBrokerSpawnOptions passes an absolute PI_CODING_AGENT_DIR to the broker
 });
 
 test("spawnBrokerIfNeeded includes stderr from default broker startup failures", async () => {
-  const root = mkdtempSync(path.join(tmpdir(), "pi-intercom-spawn-"));
-  const extensionDir = path.join(root, "pi-intercom");
+  const root = mkdtempSync(path.join(tmpdir(), "pi-herdmesh-spawn-"));
+  const extensionDir = path.join(root, "pi-herdmesh");
   const brokerDir = path.join(extensionDir, "broker");
   const fakeTsxCli = path.join(extensionDir, "node_modules", "tsx", "dist", "cli.mjs");
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -279,7 +279,7 @@ test("spawnBrokerIfNeeded includes stderr from default broker startup failures",
 });
 
 test("broker PID argv verification accepts loader wrappers only for the exact entrypoint", () => {
-  const root = mkdtempSync(path.join(tmpdir(), "pi-intercom-broker-argv-"));
+  const root = mkdtempSync(path.join(tmpdir(), "pi-herdmesh-broker-argv-"));
   const expected = path.join(root, "nested package", "broker.ts");
   mkdirSync(path.dirname(expected), { recursive: true });
   writeFileSync(expected, "export {};\n");
@@ -299,7 +299,7 @@ test("broker PID argv verification accepts loader wrappers only for the exact en
 });
 
 test("isBrokerHealthOkMessage requires every compatible health field", () => {
-  const health = { type: "health_ok", requestId: "req-1", protocol: "pi-intercom", version: 1, brokerRevision: INTERCOM_BROKER_REVISION };
+  const health = { type: "health_ok", requestId: "req-1", protocol: INTERCOM_PROTOCOL_NAME, version: 1, brokerRevision: INTERCOM_BROKER_REVISION };
   assert.equal(isBrokerHealthOkMessage(health, "req-1"), true);
   for (const key of ["type", "requestId", "protocol", "version", "brokerRevision"] as const) {
     assert.equal(isBrokerHealthOkMessage({ ...health, [key]: key === "version" || key === "brokerRevision" ? 0 : "wrong" }, "req-1"), false, key);

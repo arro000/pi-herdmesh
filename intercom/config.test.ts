@@ -8,7 +8,7 @@ import { getAskTimeoutMs, getConfigPath, loadConfig } from "./config.ts";
 function withAgentDir<T>(fn: (agentDir: string) => T): T {
   const had = Object.hasOwn(process.env, "PI_CODING_AGENT_DIR");
   const previous = process.env.PI_CODING_AGENT_DIR;
-  const agentDir = mkdtempSync(path.join(tmpdir(), "pi-intercom-config-"));
+  const agentDir = mkdtempSync(path.join(tmpdir(), "pi-herdmesh-config-"));
   process.env.PI_CODING_AGENT_DIR = agentDir;
   try {
     return fn(agentDir);

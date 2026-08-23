@@ -25,7 +25,7 @@ import { writeMessage } from "./framing.ts";
  * window even when the OS never delivers an error.
  */
 
-const homeDir = mkdtempSync(path.join(tmpdir(), "pi-intercom-liveness-unit-"));
+const homeDir = mkdtempSync(path.join(tmpdir(), "pi-herdmesh-liveness-unit-"));
 const runtimeAgentDir = process.platform === "win32" ? undefined : mkdtempSync("/tmp/piic-");
 const previousHome = process.env.HOME;
 const previousUserProfile = process.env.USERPROFILE;

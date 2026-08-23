@@ -41,7 +41,7 @@ test("getIntercomDirPath points at the intercom runtime directory under the agen
 
 test("getBrokerSocketPath uses named pipe on Windows", () => {
   const pipePath = getBrokerSocketPath("win32", "C:/Users/rcroh/.pi/agent");
-  assert.match(pipePath, /^\\\\\.\\pipe\\pi-intercom-/);
+  assert.match(pipePath, /^\\\\\.\\pipe\\pi-herdmesh-/);
   assert.doesNotMatch(pipePath, /broker\.sock$/);
 });
 
@@ -67,7 +67,7 @@ test("getBrokerListenTarget uses dynamic localhost TCP only when opted in on Win
 });
 
 test("getBrokerConnectTarget reads opt-in Windows TCP endpoint from intercom state", () => {
-  const root = mkdtempSync(join(tmpdir(), "pi-intercom-paths-"));
+  const root = mkdtempSync(join(tmpdir(), "pi-herdmesh-paths-"));
   const intercomDir = join(root, "intercom");
 
   try {
@@ -90,7 +90,7 @@ test("getBrokerConnectTarget reads opt-in Windows TCP endpoint from intercom sta
 });
 
 test("getBrokerConnectTarget rejects non-local TCP endpoint hosts", () => {
-  const root = mkdtempSync(join(tmpdir(), "pi-intercom-paths-"));
+  const root = mkdtempSync(join(tmpdir(), "pi-herdmesh-paths-"));
   const intercomDir = join(root, "intercom");
 
   try {
@@ -111,7 +111,7 @@ test("getBrokerConnectTarget rejects non-local TCP endpoint hosts", () => {
 });
 
 test("ensureIntercomRuntimeDir creates and repairs restrictive Unix directory permissions", { skip: process.platform === "win32" }, () => {
-  const root = mkdtempSync(join(tmpdir(), "pi-intercom-paths-"));
+  const root = mkdtempSync(join(tmpdir(), "pi-herdmesh-paths-"));
   const intercomDir = join(root, "intercom");
 
   try {
@@ -127,8 +127,8 @@ test("ensureIntercomRuntimeDir creates and repairs restrictive Unix directory pe
 });
 
 test("ensureIntercomRuntimeDir rejects symlinked agent and intercom parents", { skip: process.platform === "win32" }, () => {
-  const root = mkdtempSync(join(tmpdir(), "pi-intercom-paths-"));
-  const outside = mkdtempSync(join(tmpdir(), "pi-intercom-paths-outside-"));
+  const root = mkdtempSync(join(tmpdir(), "pi-herdmesh-paths-"));
+  const outside = mkdtempSync(join(tmpdir(), "pi-herdmesh-paths-outside-"));
   try {
     symlinkSync(outside, join(root, "agent"), "dir");
     assert.throws(() => ensureIntercomRuntimeDir(join(root, "agent", "intercom"), "linux"), /non-private intercom runtime directory/);
@@ -142,7 +142,7 @@ test("ensureIntercomRuntimeDir rejects symlinked agent and intercom parents", { 
 });
 
 test("runtime reads reject oversized artifacts before unbounded allocation", () => {
-  const root = mkdtempSync(join(tmpdir(), "pi-intercom-paths-"));
+  const root = mkdtempSync(join(tmpdir(), "pi-herdmesh-paths-"));
   const runtime = join(root, "runtime");
   const filePath = join(runtime, "state.json");
   try {
@@ -155,8 +155,8 @@ test("runtime reads reject oversized artifacts before unbounded allocation", () 
 });
 
 test("intercom endpoint reads reject a symlink artifact", { skip: process.platform === "win32" }, () => {
-  const root = mkdtempSync(join(tmpdir(), "pi-intercom-paths-"));
-  const outside = mkdtempSync(join(tmpdir(), "pi-intercom-paths-outside-"));
+  const root = mkdtempSync(join(tmpdir(), "pi-herdmesh-paths-"));
+  const outside = mkdtempSync(join(tmpdir(), "pi-herdmesh-paths-outside-"));
   const intercomDir = join(root, "intercom");
   try {
     ensureIntercomRuntimeDir(intercomDir, "linux");
@@ -170,8 +170,8 @@ test("intercom endpoint reads reject a symlink artifact", { skip: process.platfo
 });
 
 test("ensureIntercomRuntimeDir rejects symlink and non-directory components", { skip: process.platform === "win32" }, () => {
-  const root = mkdtempSync(join(tmpdir(), "pi-intercom-paths-"));
-  const outside = mkdtempSync(join(tmpdir(), "pi-intercom-paths-outside-"));
+  const root = mkdtempSync(join(tmpdir(), "pi-herdmesh-paths-"));
+  const outside = mkdtempSync(join(tmpdir(), "pi-herdmesh-paths-outside-"));
   try {
     symlinkSync(outside, join(root, "linked"), "dir");
     assert.throws(() => ensureIntercomRuntimeDir(join(root, "linked"), "linux"), /non-private intercom runtime directory/);
@@ -184,8 +184,8 @@ test("ensureIntercomRuntimeDir rejects symlink and non-directory components", { 
 });
 
 test("removeRuntimeFile rejects a symlinked parent without deleting outside", { skip: process.platform === "win32" }, () => {
-  const root = mkdtempSync(join(tmpdir(), "pi-intercom-paths-"));
-  const outside = mkdtempSync(join(tmpdir(), "pi-intercom-paths-outside-"));
+  const root = mkdtempSync(join(tmpdir(), "pi-herdmesh-paths-"));
+  const outside = mkdtempSync(join(tmpdir(), "pi-herdmesh-paths-outside-"));
   const runtime = join(root, ".pi", "runtime");
   const target = join(runtime, "owner.json");
   const outsideTarget = join(outside, "owner.json");
@@ -202,7 +202,7 @@ test("removeRuntimeFile rejects a symlinked parent without deleting outside", { 
 });
 
 test("restrictIntercomRuntimeFile applies restrictive Unix file permissions", { skip: process.platform === "win32" }, () => {
-  const root = mkdtempSync(join(tmpdir(), "pi-intercom-paths-"));
+  const root = mkdtempSync(join(tmpdir(), "pi-herdmesh-paths-"));
   const filePath = join(root, "broker.pid");
 
   try {
@@ -215,7 +215,7 @@ test("restrictIntercomRuntimeFile applies restrictive Unix file permissions", { 
 });
 
 test("runtime permission helpers skip chmod on Windows paths", () => {
-  const root = mkdtempSync(join(tmpdir(), "pi-intercom-paths-"));
+  const root = mkdtempSync(join(tmpdir(), "pi-herdmesh-paths-"));
   const filePath = join(root, "broker.pid");
 
   try {

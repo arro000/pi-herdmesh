@@ -14,7 +14,7 @@ test("normalizes lexical cwd variants", () => {
 });
 
 test("resolves symlinked directories to the same cwd", { skip: process.platform === "win32" }, () => {
-  const root = mkdtempSync(path.join(tmpdir(), "pi-intercom-cwd-"));
+  const root = mkdtempSync(path.join(tmpdir(), "pi-herdmesh-cwd-"));
   const real = path.join(root, "real");
   const link = path.join(root, "link");
   try {
@@ -29,14 +29,14 @@ test("resolves symlinked directories to the same cwd", { skip: process.platform 
 });
 
 test("falls back to resolved paths for missing directories", () => {
-  const missing = path.join(tmpdir(), "pi-intercom-does-not-exist", "..", "missing");
+  const missing = path.join(tmpdir(), "pi-herdmesh-does-not-exist", "..", "missing");
   assert.equal(normalizeCwd(missing), path.resolve(missing));
   assert.equal(sameCwd(missing, path.resolve(missing)), true);
   assert.equal(sameCwd(missing, path.join(path.dirname(missing), "other")), false);
 });
 
 test("evicts old cwd entries after path churn", { skip: process.platform === "win32" }, () => {
-  const root = mkdtempSync(path.join(tmpdir(), "pi-intercom-cwd-cache-"));
+  const root = mkdtempSync(path.join(tmpdir(), "pi-herdmesh-cwd-cache-"));
   const first = path.join(root, "first");
   const second = path.join(root, "second");
   const link = path.join(root, "link");

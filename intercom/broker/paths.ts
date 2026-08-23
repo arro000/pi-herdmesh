@@ -10,12 +10,12 @@ import {
 export const INTERCOM_DIR_MODE = 0o700;
 export const INTERCOM_RUNTIME_FILE_MODE = 0o600;
 export const INTERCOM_TCP_HOST = "127.0.0.1";
-export const INTERCOM_PROTOCOL_NAME = "pi-intercom";
+export const INTERCOM_PROTOCOL_NAME = "pi-herdmesh";
 export const INTERCOM_PROTOCOL_VERSION = 1;
 // Bump when the running broker implementation changes in a way that requires
 // existing broker processes to be replaced. This is intentionally separate
 // from the wire protocol version: ordinary messages remain wire-compatible.
-export const INTERCOM_BROKER_REVISION = 2;
+export const INTERCOM_BROKER_REVISION = 3;
 export const INTERCOM_BROKER_CAPABILITY = `broker-revision-${INTERCOM_BROKER_REVISION}`;
 
 export interface BrokerTcpEndpoint {
@@ -77,7 +77,7 @@ export function getBrokerSocketPath(
   agentDir: string = getAgentDirPath(),
 ): string {
   if (platform === "win32") {
-    return `\\\\.\\pipe\\pi-intercom-${sanitizePipeSegment(agentDir)}`;
+    return `\\\\.\\pipe\\pi-herdmesh-${sanitizePipeSegment(agentDir)}`;
   }
 
   return join(getIntercomDirPath(agentDir), "broker.sock");
