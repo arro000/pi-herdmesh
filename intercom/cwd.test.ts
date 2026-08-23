@@ -34,3 +34,27 @@ test("falls back to resolved paths for missing directories", () => {
   assert.equal(sameCwd(missing, path.resolve(missing)), true);
   assert.equal(sameCwd(missing, path.join(path.dirname(missing), "other")), false);
 });
+
+test("evicts old cwd entries after path churn", { skip: process.platform === "win32" }, () => {
+  const root = mkdtempSync(path.join(tmpdir(), "pi-intercom-cwd-cache-"));
+  const first = path.join(root, "first");
+  const second = path.join(root, "second");
+  const link = path.join(root, "link");
+  try {
+    mkdirSync(first);
+    mkdirSync(second);
+    symlinkSync(first, link, "dir");
+    assert.equal(normalizeCwd(link), first);
+
+    rmSync(link, { force: true });
+    symlinkSync(second, link, "dir");
+    // The cache is intentionally bounded; enough distinct paths evict the
+    // stale symlink entry so a changed target is observed on the next lookup.
+    for (let index = 0; index < 1_100; index += 1) {
+      normalizeCwd(path.join(root, `missing-${index}`));
+    }
+    assert.equal(normalizeCwd(link), second);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
