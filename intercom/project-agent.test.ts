@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -32,6 +32,32 @@ test("cwd targeting rejects ambiguous, duplicate-name, and ID-prefix matches", (
     resolveTargetInCwd({ sessions, currentSessionId: "self", targetCwd: "/other", to: "alpha-1111" }).kind,
     "missing",
   );
+});
+
+test("project pane Herdr output stays bounded while retaining trailing JSON", async () => {
+  const cwd = mkdtempSync(path.join(tmpdir(), "pi-intercom-project-output-"));
+  const herdr = path.join(cwd, "fake-herdr");
+  writeFileSync(herdr, `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  printf 'herdr 0.7.5\\n'
+  exit 0
+fi
+case "$2" in
+  split) node -e 'process.stdout.write("x".repeat(2 * 1024 * 1024)); process.stdout.write("\\n" + JSON.stringify({pane_id:"bounded-pane"}) + "\\n")' ;;
+  *) printf '{}\\n' ;;
+esac
+`);
+  chmodSync(herdr, 0o700);
+  const previous = process.env.HERDR_BIN;
+  process.env.HERDR_BIN = herdr;
+  try {
+    const launch = await openProjectPane({ cwd, focus: false });
+    assert.equal(launch.paneId, "bounded-pane");
+  } finally {
+    if (previous === undefined) delete process.env.HERDR_BIN;
+    else process.env.HERDR_BIN = previous;
+    rmSync(cwd, { recursive: true, force: true });
+  }
 });
 
 test("project pane launch is mockable and cleanup closes the pane without a GUI", async () => {
@@ -68,33 +94,40 @@ test("project pane launch is mockable and cleanup closes the pane without a GUI"
 });
 
 test("project-session readiness waits for a new matching session and honors abort", async () => {
-  let polls = 0;
-  const client = {
-    async listSessions() {
-      polls += 1;
-      return polls === 1 ? [session("self", "self")] : [session("self", "self"), session("new", "worker")];
-    },
-  };
-  const found = await waitForProjectSession(client, {
-    projectRoot: "/project",
-    currentSessionId: "self",
-    beforeSessionIds: new Set(["self"]),
-    pollMs: 1,
-  });
-  assert.equal(found.id, "new");
-
-  const controller = new AbortController();
-  controller.abort();
-  await assert.rejects(
-    waitForProjectSession(client, {
+  // Production polling timers are intentionally unref'ed; retain a test-only
+  // reference while exercising the asynchronous readiness boundary.
+  const keepAlive = setInterval(() => {}, 100);
+  try {
+    let polls = 0;
+    const client = {
+      async listSessions() {
+        polls += 1;
+        return polls === 1 ? [session("self", "self")] : [session("self", "self"), session("new", "worker")];
+      },
+    };
+    const found = await waitForProjectSession(client, {
       projectRoot: "/project",
       currentSessionId: "self",
-      beforeSessionIds: new Set(["self", "new"]),
-      signal: controller.signal,
-      timeoutMs: 10,
-    }),
-    /Cancelled/,
-  );
+      beforeSessionIds: new Set(["self"]),
+      pollMs: 1,
+    });
+    assert.equal(found.id, "new");
+
+    const controller = new AbortController();
+    controller.abort();
+    await assert.rejects(
+      waitForProjectSession(client, {
+        projectRoot: "/project",
+        currentSessionId: "self",
+        beforeSessionIds: new Set(["self", "new"]),
+        signal: controller.signal,
+        timeoutMs: 10,
+      }),
+      /Cancelled/,
+    );
+  } finally {
+    clearInterval(keepAlive);
+  }
 });
 
 test("project pane launch reports validation, unsupported, split, and start failures", async () => {

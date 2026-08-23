@@ -6,6 +6,24 @@ import type { SessionInfo } from "./types.ts";
 
 const DEFAULT_PROJECT_AGENT_TIMEOUT_MS = 20_000;
 const DEFAULT_PROJECT_AGENT_POLL_MS = 250;
+const MAX_HERDR_OUTPUT_BYTES = 1024 * 1024;
+
+/** Keep child-process diagnostics bounded while retaining useful output. */
+function appendBoundedOutput(current: string, chunk: string | Buffer, retain: "head" | "tail"): string {
+  const incoming = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+  const currentBytes = Buffer.from(current);
+  if (retain === "head") {
+    if (currentBytes.byteLength >= MAX_HERDR_OUTPUT_BYTES) return current;
+    const boundedIncoming = incoming.subarray(0, MAX_HERDR_OUTPUT_BYTES - currentBytes.byteLength);
+    return Buffer.concat([currentBytes, boundedIncoming]).toString("utf8");
+  }
+  if (incoming.byteLength >= MAX_HERDR_OUTPUT_BYTES) {
+    return incoming.subarray(incoming.byteLength - MAX_HERDR_OUTPUT_BYTES).toString("utf8");
+  }
+  const keep = MAX_HERDR_OUTPUT_BYTES - incoming.byteLength;
+  const retained = currentBytes.subarray(Math.max(0, currentBytes.byteLength - keep));
+  return Buffer.concat([retained, incoming]).toString("utf8");
+}
 
 export type HerdrErrorCode =
   | "HERDR_UNAVAILABLE"
@@ -115,8 +133,8 @@ function createHerdrClient(options: { bin?: string; spawn?: SpawnHerdr } = {}): 
 
         if (runOptions.signal?.aborted) abort();
         else runOptions.signal?.addEventListener("abort", abort, { once: true });
-        child.stdout?.on("data", (chunk) => { stdout += chunk.toString(); });
-        child.stderr?.on("data", (chunk) => { stderr += chunk.toString(); });
+        child.stdout?.on("data", (chunk) => { stdout = appendBoundedOutput(stdout, chunk, "tail"); });
+        child.stderr?.on("data", (chunk) => { stderr = appendBoundedOutput(stderr, chunk, "head"); });
         child.on("error", (cause) => {
           const code = (cause as NodeJS.ErrnoException).code;
           finish(error("HERDR_UNAVAILABLE", code === "ENOENT"
