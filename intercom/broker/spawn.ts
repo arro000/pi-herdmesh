@@ -1,11 +1,12 @@
 import { spawn } from "child_process";
-import { existsSync, readFileSync, unlinkSync, writeFileSync } from "fs";
-import { join, dirname } from "path";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { basename, dirname, join, resolve } from "path";
 import { fileURLToPath } from "url";
 import { createRequire } from "module";
 import net from "net";
 import { randomUUID } from "crypto";
 import { createMessageReader, writeMessage } from "./framing.ts";
+import { createRuntimeFile, readRuntimeFile, removeRuntimeFile } from "./safe-files.ts";
 import {
   ensureIntercomRuntimeDir,
   getAgentDirPath,
@@ -13,6 +14,7 @@ import {
   getIntercomDirPath,
   INTERCOM_PROTOCOL_NAME,
   INTERCOM_PROTOCOL_VERSION,
+  INTERCOM_BROKER_REVISION,
   INTERCOM_RUNTIME_FILE_MODE,
   restrictIntercomRuntimeFile,
   type BrokerConnectTarget,
@@ -20,6 +22,7 @@ import {
 
 const INTERCOM_DIR = getIntercomDirPath();
 const EXTENSION_DIR = join(dirname(fileURLToPath(import.meta.url)), "..");
+const BROKER_ENTRYPOINT = join(dirname(fileURLToPath(import.meta.url)), "broker.ts");
 const BROKER_PID = join(INTERCOM_DIR, "broker.pid");
 const BROKER_SPAWN_LOCK = join(INTERCOM_DIR, "broker.spawn.lock");
 const BROKER_STARTUP_STDERR_LIMIT = 4_000;
@@ -64,8 +67,33 @@ export function getTsxCliPath(extensionDir: string = EXTENSION_DIR): string {
   }
 }
 
+/** Quote one argument using the CommandLineToArgvW escaping rules.
+ *
+ * WScript.Run eventually hands this command line to CreateProcess. Doubling
+ * quotes (the VBScript string escaping rule) is not enough: embedded quotes
+ * and trailing backslashes must also be escaped for Windows argv parsing.
+ */
 function quoteWindowsArg(value: string): string {
-  return `"${value.replace(/"/g, '""')}"`;
+  let quoted = '"';
+  let backslashes = 0;
+  for (const character of value) {
+    if (character === "\\") {
+      backslashes += 1;
+      continue;
+    }
+    if (character === '"') {
+      quoted += "\\".repeat(backslashes * 2 + 1);
+      quoted += '"';
+      backslashes = 0;
+      continue;
+    }
+    quoted += "\\".repeat(backslashes);
+    quoted += character;
+    backslashes = 0;
+  }
+  // Backslashes immediately before the closing quote need doubling too.
+  quoted += "\\".repeat(backslashes * 2);
+  return `${quoted}"`;
 }
 
 export function getWindowsHiddenLauncherPath(intercomDir: string = INTERCOM_DIR): string {
@@ -109,6 +137,12 @@ export function getWindowsHiddenLauncherScript(commandLine: string): string {
   ].join("\r\n");
 }
 
+interface BrokerHealthCheck {
+  reachable: boolean;
+  compatible: boolean;
+  brokerPid?: number;
+}
+
 export function isBrokerHealthOkMessage(message: unknown, requestId: string): boolean {
   if (typeof message !== "object" || message === null || !("type" in message)) {
     return false;
@@ -117,7 +151,8 @@ export function isBrokerHealthOkMessage(message: unknown, requestId: string): bo
   return response.type === "health_ok"
     && response.requestId === requestId
     && response.protocol === INTERCOM_PROTOCOL_NAME
-    && response.version === INTERCOM_PROTOCOL_VERSION;
+    && response.version === INTERCOM_PROTOCOL_VERSION
+    && response.brokerRevision === INTERCOM_BROKER_REVISION;
 }
 
 function writeWindowsHiddenLauncher(
@@ -125,11 +160,8 @@ function writeWindowsHiddenLauncher(
   launcherPath: string = getWindowsHiddenLauncherPath(),
 ): string {
   ensureIntercomRuntimeDir(dirname(launcherPath));
-  writeFileSync(launcherPath, getWindowsHiddenLauncherScript(commandLine), {
-    encoding: "utf-8",
-    mode: INTERCOM_RUNTIME_FILE_MODE,
-  });
-  restrictIntercomRuntimeFile(launcherPath);
+  createRuntimeFile(launcherPath, getWindowsHiddenLauncherScript(commandLine), { mode: INTERCOM_RUNTIME_FILE_MODE, platform: "win32" });
+  restrictIntercomRuntimeFile(launcherPath, "win32");
   return launcherPath;
 }
 
@@ -198,7 +230,7 @@ function toError(error: unknown): Error {
 export async function spawnBrokerIfNeeded(brokerCommand: string, brokerArgs: string[]): Promise<void> {
   ensureIntercomRuntimeDir(INTERCOM_DIR);
 
-  if (await isBrokerRunning()) {
+  if ((await checkBrokerHealth()).compatible) {
     return;
   }
 
@@ -209,11 +241,17 @@ export async function spawnBrokerIfNeeded(brokerCommand: string, brokerArgs: str
   }
 
   try {
-    if (await isBrokerRunning()) {
+    // Recheck after taking the lock. Another client may have upgraded the
+    // broker between the optimistic probe and lock acquisition.
+    const health = await checkBrokerHealth();
+    if (health.compatible) {
       return;
     }
+    if (health.reachable) {
+      await replaceIncompatibleBroker(health);
+    }
 
-    const brokerPath = join(dirname(fileURLToPath(import.meta.url)), "broker.ts");
+    const brokerPath = BROKER_ENTRYPOINT;
     const launch = getBrokerLaunchSpec(brokerPath, brokerCommand, brokerArgs);
     if (launch.kind === "windows-launcher") {
       writeWindowsHiddenLauncher(launch.launcherCommandLine, launch.launcherPath);
@@ -274,21 +312,7 @@ export async function spawnBrokerIfNeeded(brokerCommand: string, brokerArgs: str
 }
 
 async function isBrokerRunning(): Promise<boolean> {
-  if (await checkSocketConnectable()) {
-    return true;
-  }
-
-  if (!existsSync(BROKER_PID)) return false;
-
-  try {
-    const pid = parseInt(readFileSync(BROKER_PID, "utf-8").trim(), 10);
-    if (!Number.isFinite(pid)) return false;
-    process.kill(pid, 0);
-    return checkSocketConnectable();
-  } catch {
-    // Missing or unreadable PID state means there is no live broker to reuse.
-    return false;
-  }
+  return (await checkBrokerHealth()).compatible;
 }
 
 function connectToBrokerTarget(target: BrokerConnectTarget): net.Socket {
@@ -297,13 +321,13 @@ function connectToBrokerTarget(target: BrokerConnectTarget): net.Socket {
     : net.connect({ host: target.host, port: target.port });
 }
 
-function checkSocketConnectable(): Promise<boolean> {
+function checkBrokerHealth(): Promise<BrokerHealthCheck> {
   return new Promise((resolve) => {
     let target: BrokerConnectTarget;
     try {
       target = getBrokerConnectTarget();
     } catch {
-      resolve(false);
+      resolve({ reachable: false, compatible: false });
       return;
     }
 
@@ -311,7 +335,8 @@ function checkSocketConnectable(): Promise<boolean> {
     const requestId = randomUUID();
     const expectedStateId = typeof target === "string" ? undefined : target.stateId;
     let settled = false;
-    const finish = (isConnected: boolean) => {
+    let connected = false;
+    const finish = (result: BrokerHealthCheck) => {
       if (settled) {
         return;
       }
@@ -321,9 +346,10 @@ function checkSocketConnectable(): Promise<boolean> {
       socket.off("error", onError);
       socket.off("data", reader);
       socket.destroy();
-      resolve(isConnected);
+      resolve(result);
     };
     const onConnect = () => {
+      connected = true;
       try {
         writeMessage(socket, {
           type: "health",
@@ -331,28 +357,147 @@ function checkSocketConnectable(): Promise<boolean> {
           ...(expectedStateId ? { stateId: expectedStateId } : {}),
         });
       } catch {
-        finish(false);
+        finish({ reachable: true, compatible: false });
       }
     };
-    const onError = () => finish(false);
+    const onError = () => finish({ reachable: connected, compatible: false });
     const reader = createMessageReader((message) => {
-      finish(isBrokerHealthOkMessage(message, requestId));
-    }, () => finish(false));
+      const response = typeof message === "object" && message !== null
+        ? message as Record<string, unknown>
+        : undefined;
+      const brokerPid = typeof response?.brokerPid === "number"
+        && Number.isSafeInteger(response.brokerPid)
+        && response.brokerPid > 0
+        ? response.brokerPid
+        : undefined;
+      finish({
+        reachable: true,
+        compatible: isBrokerHealthOkMessage(message, requestId),
+        ...(brokerPid === undefined ? {} : { brokerPid }),
+      });
+    }, () => finish({ reachable: connected, compatible: false }));
     socket.on("connect", onConnect);
     socket.on("error", onError);
     socket.on("data", reader);
-    const timeout = setTimeout(() => finish(false), 1000);
+    const timeout = setTimeout(() => finish({ reachable: connected, compatible: false }), 1000);
   });
+}
+
+function checkSocketConnectable(): Promise<boolean> {
+  return checkBrokerHealth().then((result) => result.reachable);
+}
+
+function readTrustedBrokerPid(): number | null {
+  try {
+    const pid = Number.parseInt(readRuntimeFile(BROKER_PID).trim(), 10);
+    return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
+export function isBrokerProcessArgv(argv: readonly string[], expectedBrokerPath: string = BROKER_ENTRYPOINT): boolean {
+  let expectedRealPath: string;
+  try {
+    expectedRealPath = realpathSync(resolve(expectedBrokerPath));
+  } catch {
+    return false;
+  }
+
+  // tsx and node-loader launchers add their own argv entries. Only accept an
+  // argv entry whose basename is an allowed broker script and whose realpath is
+  // exactly this package's broker entrypoint. This rejects broker.ts.bak,
+  // lookalike packages, and --loader/--import arguments from other paths.
+  for (const argument of argv) {
+    const candidateName = basename(argument);
+    if (candidateName !== "broker.ts"
+      && candidateName !== "broker.js"
+      && candidateName !== "broker.mjs"
+      && candidateName !== "broker.cjs") {
+      continue;
+    }
+    try {
+      if (realpathSync(resolve(argument)) === expectedRealPath) {
+        return true;
+      }
+    } catch {
+      // Ignore non-path argv entries and continue looking for the script.
+    }
+  }
+  return false;
+}
+
+export function readBrokerProcessArgv(pid: number): string[] | null {
+  if (pid === process.pid || process.platform !== "linux") {
+    // Windows has no safe, portable process-argv inspection. macOS also lacks
+    // procfs; fail closed rather than falling back to substring matching.
+    return null;
+  }
+  try {
+    const raw = readFileSync(`/proc/${pid}/cmdline`);
+    if (raw.length === 0) {
+      return null;
+    }
+    const argv = raw.toString("utf8").split("\0");
+    if (argv.at(-1) === "") {
+      argv.pop();
+    }
+    return argv.length > 0 && argv.every((argument) => argument.length > 0) ? argv : null;
+  } catch {
+    // A process that cannot be inspected is not safe to terminate.
+    return null;
+  }
+}
+
+export function isSafeBrokerPid(
+  pid: number,
+  health: Pick<BrokerHealthCheck, "reachable" | "brokerPid">,
+  expectedBrokerPath: string = BROKER_ENTRYPOINT,
+): boolean {
+  if (pid === process.pid || !health.reachable) {
+    return false;
+  }
+  // New brokers identify themselves in health. This prevents a stale PID file
+  // from ever causing an unrelated process to be terminated.
+  if (health.brokerPid !== undefined && health.brokerPid !== pid) {
+    return false;
+  }
+  const argv = readBrokerProcessArgv(pid);
+  return argv !== null && isBrokerProcessArgv(argv, expectedBrokerPath);
+}
+
+async function replaceIncompatibleBroker(health: BrokerHealthCheck): Promise<void> {
+  const pid = readTrustedBrokerPid();
+  if (pid === null || !isSafeBrokerPid(pid, health)) {
+    throw new Error("Cannot safely replace incompatible intercom broker: trusted broker PID could not be verified");
+  }
+
+  try {
+    process.kill(pid, "SIGTERM");
+  } catch (error) {
+    const code = error instanceof Error ? (error as NodeJS.ErrnoException).code : undefined;
+    if (code !== "ESRCH") {
+      throw new Error(`Failed to terminate incompatible intercom broker (pid ${pid})`, { cause: error });
+    }
+  }
+
+  const timeoutMs = 5000;
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const current = await checkBrokerHealth();
+    if (!current.reachable) {
+      return;
+    }
+    await sleep(100);
+  }
+  throw new Error("Incompatible intercom broker did not release its socket after termination");
 }
 
 function acquireSpawnLock(): boolean {
   const maxRetries = 5;
   for (let attempt = 0; attempt < maxRetries; attempt++) {
     try {
-      writeFileSync(BROKER_SPAWN_LOCK, `${process.pid}\n${Date.now()}\n`, {
-        flag: "wx",
-        mode: INTERCOM_RUNTIME_FILE_MODE,
-      });
+      createRuntimeFile(BROKER_SPAWN_LOCK, `${process.pid}\n${Date.now()}\n`, { mode: INTERCOM_RUNTIME_FILE_MODE });
       restrictIntercomRuntimeFile(BROKER_SPAWN_LOCK);
       return true;
     } catch (error) {
@@ -361,7 +506,7 @@ function acquireSpawnLock(): boolean {
       }
       if (isSpawnLockStale()) {
         try {
-          unlinkSync(BROKER_SPAWN_LOCK);
+          removeRuntimeFile(BROKER_SPAWN_LOCK);
         } catch {
           // If we can't delete the stale lock, retry a few times before giving up
         }
@@ -374,26 +519,31 @@ function acquireSpawnLock(): boolean {
 }
 
 function isSpawnLockStale(): boolean {
-  if (!existsSync(BROKER_SPAWN_LOCK)) {
-    return false;
-  }
-
   try {
-    const [pidLine = "", createdAtLine = "0"] = readFileSync(BROKER_SPAWN_LOCK, "utf-8").trim().split("\n");
+    const [pidLine = "", createdAtLine = "0"] = readRuntimeFile(BROKER_SPAWN_LOCK).trim().split("\n");
     const pid = Number.parseInt(pidLine, 10);
     const createdAt = Number.parseInt(createdAtLine, 10);
     const ageMs = Date.now() - createdAt;
 
-    if (Number.isFinite(pid)) {
+    if (Number.isSafeInteger(pid) && pid > 0) {
       try {
         process.kill(pid, 0);
-      } catch {
-        // The process that created the lock is gone.
-        return true;
+      } catch (error) {
+        // EPERM means the process exists but cannot be probed (common on
+        // Windows under a different user); only ESRCH proves it is gone.
+        const code = error instanceof Error ? (error as NodeJS.ErrnoException).code : undefined;
+        if (code === "EPERM") {
+          return false;
+        }
+        if (code === "ESRCH") {
+          return true;
+        }
+        // Unknown probe errors are fail-closed while the lock is young, then
+        // the age limit below permits recovery from malformed/stuck locks.
       }
     }
 
-    return !Number.isFinite(createdAt) || ageMs > 10_000;
+    return !Number.isSafeInteger(createdAt) || ageMs > 10_000;
   } catch {
     // Unreadable lock contents are treated as stale so a new broker can start.
     return true;
@@ -402,7 +552,7 @@ function isSpawnLockStale(): boolean {
 
 function releaseSpawnLock(): void {
   try {
-    unlinkSync(BROKER_SPAWN_LOCK);
+    removeRuntimeFile(BROKER_SPAWN_LOCK);
   } catch {
     // Another cleanup path may already have removed the lock.
   }
@@ -411,7 +561,7 @@ function releaseSpawnLock(): void {
 async function waitForBroker(timeoutMs = 5000): Promise<void> {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
-    if (await checkSocketConnectable()) {
+    if ((await checkBrokerHealth()).compatible) {
       return;
     }
     await sleep(100);

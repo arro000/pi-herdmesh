@@ -7,12 +7,16 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   getBrokerLaunchSpec,
   getBrokerSpawnOptions,
+  isBrokerProcessArgv,
+  isSafeBrokerPid,
+  readBrokerProcessArgv,
   getTsxCliPath,
   getWindowsHiddenLauncherScript,
   getWindowsBrokerCommandLine,
   getWindowsHiddenLauncherPath,
   isBrokerHealthOkMessage,
 } from "./spawn.ts";
+import { INTERCOM_BROKER_REVISION } from "./paths.ts";
 
 test("getTsxCliPath resolves tsx cli via module resolution", () => {
   const cliPath = getTsxCliPath();
@@ -72,6 +76,28 @@ test("getWindowsBrokerCommandLine wraps node, resolved tsx cli, and broker path"
     commandLine,
     `"C:/Program Files/nodejs/node.exe" "${expectedTsxPath}" "C:/repo/broker.ts"`,
   );
+});
+
+test("Windows command line quoting preserves custom commands and embedded quotes", () => {
+  const commandLine = getWindowsBrokerCommandLine(
+    "C:/repo/odd\"broker.ts",
+    "C:/repo",
+    "C:/Program Files/Pi/pi.exe",
+    "custom tool",
+    ["--flag", "a\"b"],
+  );
+  assert.equal(commandLine, String.raw`"custom tool" "--flag" "a\"b" "C:/repo/odd\"broker.ts"`);
+});
+
+test("Windows command line quoting doubles trailing backslashes", () => {
+  const commandLine = getWindowsBrokerCommandLine(
+    "C:\\Program Files\\Pi\\broker\\",
+    "C:/repo",
+    "C:/Program Files/nodejs/node.exe",
+    "custom tool",
+    [],
+  );
+  assert.equal(commandLine, String.raw`"custom tool" "C:\Program Files\Pi\broker\\"`);
 });
 
 test("getWindowsHiddenLauncherScript runs the broker command without showing a console", () => {
@@ -217,7 +243,7 @@ test("spawnBrokerIfNeeded includes stderr from default broker startup failures",
     writeFileSync(fakeTsxCli, "process.stderr.write('fake tsx failed\\n'); process.exit(1);\n");
 
     const sourceDir = path.dirname(fileURLToPath(import.meta.url));
-    for (const fileName of ["spawn.ts", "framing.ts", "paths.ts"]) {
+    for (const fileName of ["spawn.ts", "framing.ts", "paths.ts", "safe-files.ts"]) {
       cpSync(path.join(sourceDir, fileName), path.join(brokerDir, fileName));
     }
 
@@ -241,9 +267,44 @@ test("spawnBrokerIfNeeded includes stderr from default broker startup failures",
   }
 });
 
-test("isBrokerHealthOkMessage requires the intercom protocol marker", () => {
-  assert.equal(isBrokerHealthOkMessage({ type: "health_ok", requestId: "req-1", protocol: "pi-intercom", version: 1 }, "req-1"), true);
-  assert.equal(isBrokerHealthOkMessage({ type: "health_ok", requestId: "req-1" }, "req-1"), false);
-  assert.equal(isBrokerHealthOkMessage({ type: "health_ok", requestId: "req-2", protocol: "pi-intercom", version: 1 }, "req-1"), false);
+test("broker PID argv verification accepts loader wrappers only for the exact entrypoint", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "pi-intercom-broker-argv-"));
+  const expected = path.join(root, "nested package", "broker.ts");
+  mkdirSync(path.dirname(expected), { recursive: true });
+  writeFileSync(expected, "export {};\n");
+  try {
+    const tsxArgv = ["/usr/bin/node", path.join(root, "tsx", "cli.mjs"), expected];
+    const loaderArgv = ["/usr/bin/node", "--import", path.join(root, "tsx", "loader.mjs"), expected];
+    assert.equal(isBrokerProcessArgv(tsxArgv, expected), true);
+    assert.equal(isBrokerProcessArgv(loaderArgv, expected), true);
+    assert.equal(isBrokerProcessArgv([...tsxArgv.slice(0, -1), `${expected}.bak`], expected), false);
+    assert.equal(isBrokerProcessArgv([...tsxArgv.slice(0, -1), path.join(root, "other", "broker.ts")], expected), false);
+    assert.equal(isBrokerProcessArgv(["/usr/bin/node", "--eval", `require(${JSON.stringify(expected)})`], expected), false);
+    assert.equal(readBrokerProcessArgv(999_999_999), null);
+    assert.equal(isSafeBrokerPid(process.pid, { reachable: true, brokerPid: process.pid }, expected), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("isBrokerHealthOkMessage requires every compatible health field", () => {
+  const health = { type: "health_ok", requestId: "req-1", protocol: "pi-intercom", version: 1, brokerRevision: INTERCOM_BROKER_REVISION };
+  assert.equal(isBrokerHealthOkMessage(health, "req-1"), true);
+  for (const key of ["type", "requestId", "protocol", "version", "brokerRevision"] as const) {
+    assert.equal(isBrokerHealthOkMessage({ ...health, [key]: key === "version" || key === "brokerRevision" ? 0 : "wrong" }, "req-1"), false, key);
+  }
+  assert.equal(isBrokerHealthOkMessage({ ...health, brokerRevision: INTERCOM_BROKER_REVISION - 1 }, "req-1"), false);
+  assert.equal(isBrokerHealthOkMessage({ ...health, brokerRevision: undefined }, "req-1"), false);
+  assert.equal(isBrokerHealthOkMessage({ ...health, requestId: "req-2" }, "req-1"), false);
+  assert.equal(isBrokerHealthOkMessage(null, "req-1"), false);
+  assert.equal(isBrokerHealthOkMessage([], "req-1"), false);
   assert.equal(isBrokerHealthOkMessage("ok", "req-1"), false);
+});
+
+test("safe broker PID checks fail closed for unreachable or mismatched health", () => {
+  const expected = fileURLToPath(import.meta.url).replace(/spawn\.test\.ts$/, "spawn.ts");
+  assert.equal(isSafeBrokerPid(process.pid + 1, { reachable: false }), false);
+  assert.equal(isSafeBrokerPid(process.pid + 1, { reachable: true, brokerPid: process.pid }), false);
+  assert.equal(isSafeBrokerPid(process.pid, { reachable: true }), false);
+  assert.equal(isSafeBrokerPid(999_999_999, { reachable: true }, expected), false);
 });

@@ -1,12 +1,11 @@
-import { existsSync, readFileSync } from "node:fs";
+import { isUnsafeRuntimePath, readRuntimeFile } from "./safe-files.ts";
 
 export function assertNoLiveBroker(pidPath: string): void {
-  if (!existsSync(pidPath)) return;
-
   let pid: number;
   try {
-    pid = Number.parseInt(readFileSync(pidPath, "utf8").trim(), 10);
-  } catch {
+    pid = Number.parseInt(readRuntimeFile(pidPath).trim(), 10);
+  } catch (error) {
+    if (isUnsafeRuntimePath(error)) throw error;
     return;
   }
   if (!Number.isSafeInteger(pid) || pid <= 0) return;

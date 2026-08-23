@@ -1,12 +1,22 @@
-import { chmodSync, mkdirSync, readFileSync } from "fs";
-import { isAbsolute, join, resolve } from "path";
-import { homedir } from "os";
+import { chmodSync, closeSync, constants, fchmodSync, fstatSync, lstatSync, openSync } from "node:fs";
+import { isAbsolute, join, resolve } from "node:path";
+import { homedir } from "node:os";
+import {
+  ensureRuntimeDirectory,
+  readRuntimeFile,
+  validateRuntimeDirectory,
+} from "./safe-files.ts";
 
 export const INTERCOM_DIR_MODE = 0o700;
 export const INTERCOM_RUNTIME_FILE_MODE = 0o600;
 export const INTERCOM_TCP_HOST = "127.0.0.1";
 export const INTERCOM_PROTOCOL_NAME = "pi-intercom";
 export const INTERCOM_PROTOCOL_VERSION = 1;
+// Bump when the running broker implementation changes in a way that requires
+// existing broker processes to be replaced. This is intentionally separate
+// from the wire protocol version: ordinary messages remain wire-compatible.
+export const INTERCOM_BROKER_REVISION = 2;
+export const INTERCOM_BROKER_CAPABILITY = `broker-revision-${INTERCOM_BROKER_REVISION}`;
 
 export interface BrokerTcpEndpoint {
   transport: "tcp";
@@ -80,7 +90,7 @@ export function getBrokerConnectTarget(
 ): BrokerConnectTarget {
   if (shouldUseWindowsTcpTransport(platform, env)) {
     const endpointFile = getBrokerPortFilePath(intercomDir);
-    const raw = readFileSync(endpointFile, "utf-8");
+    const raw = readRuntimeFile(endpointFile);
     const parsed: unknown = JSON.parse(raw);
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
       throw new Error(`Invalid intercom TCP endpoint at ${endpointFile}: expected a JSON object`);
@@ -119,17 +129,43 @@ export function ensureIntercomRuntimeDir(
   intercomDir: string = getIntercomDirPath(),
   platform: NodeJS.Platform = process.platform,
 ): void {
-  mkdirSync(intercomDir, { recursive: true, mode: INTERCOM_DIR_MODE });
-  if (platform !== "win32") {
-    chmodSync(intercomDir, INTERCOM_DIR_MODE);
+  try {
+    ensureRuntimeDirectory(intercomDir, platform);
+  } catch (error) {
+    if (error instanceof Error && /non-private runtime directory/.test(error.message)) {
+      const wrapped = new Error(error.message.replace("non-private runtime directory", "non-private intercom runtime directory"), { cause: error });
+      (wrapped as NodeJS.ErrnoException).code = (error as NodeJS.ErrnoException).code;
+      throw wrapped;
+    }
+    throw error;
   }
 }
 
 export function restrictIntercomRuntimeFile(
   filePath: string,
   platform: NodeJS.Platform = process.platform,
+  allowSocket = false,
 ): void {
-  if (platform !== "win32") {
-    chmodSync(filePath, INTERCOM_RUNTIME_FILE_MODE);
+  // Validate the complete chain before touching permissions. chmod(path) can
+  // follow a destination symlink, so use a descriptor with no-follow flags.
+  validateRuntimeDirectory(resolve(filePath, ".."));
+  const initial = lstatSync(filePath);
+  if (initial.isSymbolicLink() || (!initial.isFile() && !(allowSocket && initial.isSocket?.()))) {
+    throw new Error(`Refusing to restrict non-regular intercom runtime file '${filePath}'`);
+  }
+  // Unix sockets cannot be opened with O_RDONLY (ENXIO). lstat above still
+  // rejects symlinks; chmod is the only portable permission operation for a
+  // listening socket.
+  if (allowSocket && initial.isSocket?.()) {
+    if (platform !== "win32") chmodSync(filePath, INTERCOM_RUNTIME_FILE_MODE);
+    return;
+  }
+  const descriptor = openSync(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const stat = fstatSync(descriptor);
+    if (!stat.isFile() && !(allowSocket && stat.isSocket?.())) throw new Error(`Refusing to restrict non-regular intercom runtime file '${filePath}'`);
+    if (platform !== "win32") fchmodSync(descriptor, INTERCOM_RUNTIME_FILE_MODE);
+  } finally {
+    closeSync(descriptor);
   }
 }

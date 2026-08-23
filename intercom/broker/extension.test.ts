@@ -1,16 +1,23 @@
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { createHash } from "node:crypto";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import type { BrokerMessage, SessionRegistration } from "../types.ts";
 import { IntercomClient } from "./client.ts";
-import { ExtensionStateManager } from "./extension-state.ts";
+import {
+  EXTENSION_STATE_CACHE_RETENTION_MS,
+  ExtensionStateManager,
+  MAX_CACHED_EXTENSION_STATES,
+} from "./extension-state.ts";
 
-const repoDir = path.resolve(process.cwd(), "intercom");
-const tsxCli = path.resolve(process.cwd(), "node_modules", "tsx", "dist", "cli.mjs");
+const repoDir = fileURLToPath(new URL("..", import.meta.url));
+const tsxCli = path.join(path.dirname(createRequire(import.meta.url).resolve("tsx")), "cli.mjs");
 
 function registration(name: string, startedAt: number, ownerEligible?: boolean): SessionRegistration {
   return {
@@ -363,6 +370,64 @@ test("extension state compare-and-swap rejects stale and invalid revisions", () 
     });
   } finally {
     rmSync(runtimeDir, { recursive: true, force: true });
+  }
+});
+
+test("extension state cache stays bounded and reloads evicted namespaces", () => {
+  const runtimeDir = mkdtempSync(path.join(tmpdir(), "pi-intercom-state-cache-bound-"));
+  try {
+    const manager = new ExtensionStateManager(runtimeDir);
+    for (let index = 0; index < MAX_CACHED_EXTENSION_STATES + 32; index++) {
+      const namespace = `stress/${index}`;
+      assert.equal(manager.commitState(namespace, 0, { index }).committed, true);
+    }
+    const states = (manager as unknown as { states: Map<string, unknown> }).states;
+    assert.ok(states.size <= MAX_CACHED_EXTENSION_STATES);
+    assert.deepEqual(manager.loadState("stress/0"), { revision: 1, payload: { index: 0 } });
+    assert.ok(states.size <= MAX_CACHED_EXTENSION_STATES);
+  } finally {
+    rmSync(runtimeDir, { recursive: true, force: true });
+  }
+});
+
+test("extension state cache prunes idle entries and validates namespaces", () => {
+  const runtimeDir = mkdtempSync(path.join(tmpdir(), "pi-intercom-state-cache-retention-"));
+  const originalNow = Date.now;
+  let now = 1_000_000;
+  Date.now = () => now;
+  try {
+    const manager = new ExtensionStateManager(runtimeDir);
+    assert.equal(manager.commitState("retained/v1", 0, { value: 1 }).committed, true);
+    now += EXTENSION_STATE_CACHE_RETENTION_MS + 1;
+    // Any subsequent access performs pruning before reading/writing.
+    assert.equal(manager.commitState("fresh/v1", 0, { value: 2 }).committed, true);
+    const states = (manager as unknown as { states: Map<string, unknown> }).states;
+    assert.equal(states.has("retained/v1"), false);
+    assert.deepEqual(manager.loadState("retained/v1"), { revision: 1, payload: { value: 1 } });
+    assert.equal(manager.commitState("../unsafe", 0, {}).committed, false);
+    assert.equal(manager.commitState("Upper/v1", 0, {}).committed, false);
+    assert.equal(manager.getCurrentRevision("../unsafe"), 0);
+  } finally {
+    Date.now = originalNow;
+    rmSync(runtimeDir, { recursive: true, force: true });
+  }
+});
+
+test("extension state rejects symlink artifacts", { skip: process.platform === "win32" }, () => {
+  const root = mkdtempSync(path.join(tmpdir(), "pi-intercom-extension-state-"));
+  const outside = mkdtempSync(path.join(tmpdir(), "pi-intercom-extension-outside-"));
+  const namespace = "test/v1";
+  const manager = new ExtensionStateManager(root);
+  const stateDir = path.join(root, "extension-state");
+  const statePath = path.join(stateDir, `${createHash("sha256").update(namespace).digest("hex")}.json`);
+  try {
+    const outsideState = path.join(outside, "state.json");
+    writeFileSync(outsideState, "{}\n");
+    symlinkSync(outsideState, statePath);
+    assert.throws(() => manager.loadState(namespace), /symlink|non-regular/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
   }
 });
 

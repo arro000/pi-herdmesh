@@ -1,9 +1,17 @@
 {
   "name": "pi-herdmesh",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "description": "Visible, lifecycle-safe Pi subagents orchestrated through Herdr.",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/arro000/pi-herdmesh.git"
+  },
+  "homepage": "https://github.com/arro000/pi-herdmesh#readme",
+  "bugs": {
+    "url": "https://github.com/arro000/pi-herdmesh/issues"
+  },
   "engines": {
     "node": ">=20"
   },
@@ -16,8 +24,15 @@
   ],
   "files": [
     "assets",
+    "examples",
+    "skills",
     "index.ts",
     "herdmesh.ts",
+    "agent-state.ts",
+    "output-bounds.ts",
+    "output-projections.ts",
+    "diagnostics.ts",
+    "durable-store.ts",
     "lifecycle.ts",
     "herdr.ts",
     "profiles.ts",
@@ -25,16 +40,23 @@
     "result-store.ts",
     "types.ts",
     "intercom",
+    "!intercom/**/*.test.ts",
+    "!intercom/test/**",
+    "!intercom/test-runner.mjs",
     "README.md",
+    "CHANGELOG.md",
     "CONTRIBUTING.md",
     "SECURITY.md",
     "THIRD_PARTY_NOTICES.md",
     "LICENSE"
   ],
   "scripts": {
-    "test": "tsx test.mjs && tsx result-store.test.mjs && tsx --test lifecycle.e2e.test.mjs && npm run test:intercom",
-    "test:intercom": "tsx --test intercom/broker/client.test.ts intercom/broker/client-liveness.test.ts intercom/broker/compatibility.test.ts intercom/broker/compatibility.integration.test.ts intercom/broker/extension.test.ts intercom/broker/framing.test.ts intercom/broker/paths.test.ts intercom/broker/runtime-claim.test.ts intercom/broker/spawn.test.ts",
+    "test": "tsx test.mjs && tsx agent-state.test.mjs && tsx output-bounds.test.mjs && tsx herdr.test.mjs && tsx durable-store.test.mjs && tsx result-store.test.mjs && tsx diagnostics.test.mjs && tsx --test lifecycle-output-fuzz.test.mjs && tsx --test soak-fault.test.mjs && tsx --test lifecycle.e2e.test.mjs && npm run test:intercom",
+    "test:intercom": "npm --prefix intercom test",
+    "test:coverage": "c8 --all --check-coverage --lines=75 --statements=75 --branches=75 --functions=80 --include='*.ts' --include='intercom/**/*.ts' --exclude='**/*.test.ts' --exclude='node_modules/**' --reporter=text --reporter=json-summary npm test",
     "check:load": "pi -e ./index.ts --list-models",
+    "check": "npm run typecheck && npm test && npm run check:load",
+    "check:pack": "npm pack --dry-run",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
@@ -51,11 +73,12 @@
       "./index.ts"
     ],
     "skills": [
-      "./intercom/skills"
+      "./skills"
     ]
   },
   "devDependencies": {
     "@types/node": "^26.2.0",
+    "c8": "^10.1.3",
     "typescript": "^7.0.2"
   }
 }

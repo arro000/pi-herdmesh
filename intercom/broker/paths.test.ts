@@ -1,8 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { removeRuntimeFile } from "./safe-files.ts";
 import {
   ensureIntercomRuntimeDir,
   getAgentDirPath,
@@ -122,6 +123,68 @@ test("ensureIntercomRuntimeDir creates and repairs restrictive Unix directory pe
     assert.equal(statSync(intercomDir).mode & 0o777, INTERCOM_DIR_MODE);
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("ensureIntercomRuntimeDir rejects symlinked agent and intercom parents", { skip: process.platform === "win32" }, () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-intercom-paths-"));
+  const outside = mkdtempSync(join(tmpdir(), "pi-intercom-paths-outside-"));
+  try {
+    symlinkSync(outside, join(root, "agent"), "dir");
+    assert.throws(() => ensureIntercomRuntimeDir(join(root, "agent", "intercom"), "linux"), /non-private intercom runtime directory/);
+    mkdirSync(join(root, "real-agent"));
+    symlinkSync(outside, join(root, "real-agent", "intercom"), "dir");
+    assert.throws(() => ensureIntercomRuntimeDir(join(root, "real-agent", "intercom"), "linux"), /non-private intercom runtime directory/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test("intercom endpoint reads reject a symlink artifact", { skip: process.platform === "win32" }, () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-intercom-paths-"));
+  const outside = mkdtempSync(join(tmpdir(), "pi-intercom-paths-outside-"));
+  const intercomDir = join(root, "intercom");
+  try {
+    ensureIntercomRuntimeDir(intercomDir, "linux");
+    writeFileSync(join(outside, "endpoint.json"), JSON.stringify({ transport: "tcp", host: "127.0.0.1", port: 41234, stateId: "outside" }));
+    symlinkSync(join(outside, "endpoint.json"), getBrokerPortFilePath(intercomDir));
+    assert.throws(() => getBrokerConnectTarget("win32", { PI_INTERCOM_TRANSPORT: "tcp" }, intercomDir), /symlink|non-regular/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test("ensureIntercomRuntimeDir rejects symlink and non-directory components", { skip: process.platform === "win32" }, () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-intercom-paths-"));
+  const outside = mkdtempSync(join(tmpdir(), "pi-intercom-paths-outside-"));
+  try {
+    symlinkSync(outside, join(root, "linked"), "dir");
+    assert.throws(() => ensureIntercomRuntimeDir(join(root, "linked"), "linux"), /non-private intercom runtime directory/);
+    writeFileSync(join(root, "file"), "not a directory");
+    assert.throws(() => ensureIntercomRuntimeDir(join(root, "file", "child"), "linux"), /non-private intercom runtime directory/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test("removeRuntimeFile rejects a symlinked parent without deleting outside", { skip: process.platform === "win32" }, () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-intercom-paths-"));
+  const outside = mkdtempSync(join(tmpdir(), "pi-intercom-paths-outside-"));
+  const runtime = join(root, ".pi", "runtime");
+  const target = join(runtime, "owner.json");
+  const outsideTarget = join(outside, "owner.json");
+  try {
+    mkdirSync(join(root, ".pi"));
+    writeFileSync(outsideTarget, "outside owner");
+    symlinkSync(outside, runtime, "dir");
+    assert.throws(() => removeRuntimeFile(target), /symlink|non-private runtime directory/);
+    assert.equal(statSync(outsideTarget).isFile(), true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
   }
 });
 

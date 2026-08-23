@@ -4,12 +4,23 @@ import type {
   MessageControl,
   MessageReceipt,
   MessageReceiptStatus,
+  DeliveryState,
+  CancellationState,
   SessionInfo,
   SessionRegistration,
 } from "../types.ts";
+import { validateIntercomInput } from "../input-limits.ts";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isDeliveryState(value: unknown): value is DeliveryState {
+  return value === "delivered" || value === "queued";
+}
+
+function isCancellationState(value: unknown): value is CancellationState {
+  return value === "removed" || value === "requested" || value === "not_cancellable" || value === "unknown" || value === "wrong_sender";
 }
 
 function isMessageReceiptStatus(value: unknown): value is MessageReceiptStatus {
@@ -31,6 +42,14 @@ export function isMessageReceipt(value: unknown): value is MessageReceipt {
     return false;
   }
   return value.detail === undefined || typeof value.detail === "string";
+}
+
+export function isDeliveryStateValue(value: unknown): value is DeliveryState {
+  return isDeliveryState(value);
+}
+
+export function isCancellationStateValue(value: unknown): value is CancellationState {
+  return isCancellationState(value);
 }
 
 export function isMessageControl(value: unknown): value is MessageControl {
@@ -104,8 +123,15 @@ export function isMessage(value: unknown): value is Message {
     return false;
   }
 
-  return value.content.attachments === undefined
-    || (Array.isArray(value.content.attachments) && value.content.attachments.every(isAttachment));
+  if (value.content.attachments !== undefined
+    && (!Array.isArray(value.content.attachments) || !value.content.attachments.every(isAttachment))) {
+    return false;
+  }
+
+  return validateIntercomInput({
+    text: value.content.text,
+    attachments: value.content.attachments as Attachment[] | undefined,
+  }) === null;
 }
 
 export function isSessionInfo(value: unknown): value is SessionInfo {
@@ -129,6 +155,9 @@ export function isSessionInfo(value: unknown): value is SessionInfo {
   }
 
   if (value.runtimeFallbackAlias !== undefined && typeof value.runtimeFallbackAlias !== "boolean") {
+    return false;
+  }
+  if (value.connectedAt !== undefined && typeof value.connectedAt !== "number") {
     return false;
   }
 

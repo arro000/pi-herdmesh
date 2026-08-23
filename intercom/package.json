@@ -1,24 +1,29 @@
 {
   "name": "pi-intercom",
-  "version": "0.10.1",
+  "version": "0.10.2",
   "license": "MIT",
   "type": "module",
   "main": "index.ts",
   "files": [
     "index.ts",
     "types.ts",
+    "input-limits.ts",
+    "test-runner.mjs",
     "config.ts",
     "cwd.ts",
     "extension-api.ts",
     "format-context.ts",
     "project-agent.ts",
+    "presentation.ts",
     "reply-tracker.ts",
     "broker/**/*.ts",
     "ui/**/*.ts",
-    "skills/**/*"
+    "skills/**/*",
+    "!**/*.test.ts",
+    "!test/**"
   ],
   "scripts": {
-    "test": "tsx --test broker/client.test.ts broker/client-liveness.test.ts broker/extension.test.ts broker/framing.test.ts broker/paths.test.ts broker/runtime-claim.test.ts broker/spawn.test.ts config.test.ts cwd.test.ts format-context.test.ts project-agent.test.ts reply-tracker.test.ts intercom.integration.test.ts test/inline-message.test.ts test/overlay-width.test.ts"
+    "test": "node test-runner.mjs"
   },
   "keywords": [
     "pi-package"

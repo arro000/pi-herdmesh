@@ -13,7 +13,13 @@ export interface AgentProfile {
 }
 
 function isDirectory(candidate: string): boolean {
-  try { return fs.statSync(candidate).isDirectory(); } catch { return false; }
+  try {
+    const stat = fs.lstatSync(candidate);
+    // A project-controlled `.pi/agents` symlink could redirect profile
+    // discovery into an unrelated trusted directory. Profile files may be
+    // symlinks only when they resolve back under a real project profile root.
+    return stat.isDirectory() && !stat.isSymbolicLink();
+  } catch { return false; }
 }
 
 /** Find the nearest project profile root. Both supported directories may coexist. */

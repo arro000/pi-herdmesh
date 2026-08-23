@@ -3,8 +3,9 @@ import net from "net";
 import { randomUUID } from "crypto";
 import { writeMessage, createMessageReader } from "./framing.ts";
 import { getBrokerConnectTarget, type BrokerConnectTarget } from "./paths.ts";
-import { isMessage, isMessageControl, isMessageReceipt, isSessionInfo } from "./protocol.ts";
+import { isCancellationStateValue, isDeliveryStateValue, isMessage, isMessageControl, isMessageReceipt, isSessionInfo } from "./protocol.ts";
 import { EXTENSION_BUS_FEATURE } from "../types.ts";
+import { assertValidIntercomInput } from "../input-limits.ts";
 import type {
   Attachment,
   BrokerMessage,
@@ -14,6 +15,8 @@ import type {
   MessageReceipt,
   SessionInfo,
   SessionRegistration,
+  DeliveryState,
+  CancellationState,
 } from "../types.ts";
 
 interface SendOptions {
@@ -26,10 +29,14 @@ interface SendOptions {
   retryOf?: string;
 }
 
-interface SendResult {
+export interface SendResult {
   id: string;
   delivered: boolean;
   reason?: string;
+  /** `queued` means the broker accepted mail for a disconnected recipient. */
+  deliveryState?: DeliveryState;
+  /** Present for cancelMessage responses; retained alongside `delivered` for compatibility. */
+  cancellationState?: CancellationState;
 }
 
 function toError(error: unknown): Error {
@@ -53,6 +60,11 @@ function getLivenessTimeoutMs(): number {
   const raw = Number.parseInt(process.env.PI_INTERCOM_LIVENESS_TIMEOUT_MS ?? "", 10);
   return Number.isFinite(raw) && raw > 0 ? Math.min(raw, getLivenessIntervalMs()) : 5_000;
 }
+
+// Keep unresolved request state bounded when a peer accepts writes but stops
+// acknowledging them. The broker's 128-worker batches fit comfortably under
+// this ceiling while a dead connection cannot retain unbounded timers.
+export const MAX_PENDING_CLIENT_REQUESTS = 512;
 
 function connectToBrokerTarget(target: BrokerConnectTarget): net.Socket {
   return typeof target === "string"
@@ -366,8 +378,10 @@ export class IntercomClient extends EventEmitter {
       }
 
       case "delivered": {
-        const { messageId } = brokerMessage;
-        if (typeof messageId !== "string") {
+        const { messageId, deliveryState, cancellationState } = brokerMessage;
+        if (typeof messageId !== "string"
+          || (deliveryState !== undefined && !isDeliveryStateValue(deliveryState))
+          || (cancellationState !== undefined && !isCancellationStateValue(cancellationState))) {
           throw new Error("Invalid delivered message");
         }
 
@@ -378,13 +392,19 @@ export class IntercomClient extends EventEmitter {
         }
 
         this.pendingSends.delete(messageId);
-        pending.resolve({ id: messageId, delivered: true });
+        pending.resolve({
+          id: messageId,
+          delivered: true,
+          ...(deliveryState !== undefined ? { deliveryState } : {}),
+          ...(cancellationState !== undefined ? { cancellationState } : {}),
+        });
         break;
       }
 
       case "delivery_failed": {
-        const { messageId, reason } = brokerMessage;
-        if (typeof messageId !== "string" || typeof reason !== "string") {
+        const { messageId, reason, cancellationState } = brokerMessage;
+        if (typeof messageId !== "string" || typeof reason !== "string"
+          || (cancellationState !== undefined && !isCancellationStateValue(cancellationState))) {
           throw new Error("Invalid delivery_failed message");
         }
 
@@ -395,7 +415,12 @@ export class IntercomClient extends EventEmitter {
         }
 
         this.pendingSends.delete(messageId);
-        pending.resolve({ id: messageId, delivered: false, reason });
+        pending.resolve({
+          id: messageId,
+          delivered: false,
+          reason,
+          ...(cancellationState !== undefined ? { cancellationState } : {}),
+        });
         break;
       }
 
@@ -587,6 +612,10 @@ export class IntercomClient extends EventEmitter {
     }
     
     return new Promise((resolve, reject) => {
+      if (this.pendingLists.size >= MAX_PENDING_CLIENT_REQUESTS) {
+        reject(new Error("Too many pending list requests"));
+        return;
+      }
       const requestId = randomUUID();
       const wrappedResolve = (sessions: SessionInfo[]) => {
         clearTimeout(timeout);
@@ -616,11 +645,12 @@ export class IntercomClient extends EventEmitter {
   send(to: string, options: SendOptions): Promise<SendResult> {
     let socket: net.Socket;
     try {
+      assertValidIntercomInput(options);
       socket = this.requireActiveSocket();
     } catch (error) {
       return Promise.reject(toError(error));
     }
-    
+
     const messageId = options.messageId ?? randomUUID();
     const message: Message = {
       id: messageId,
@@ -637,6 +667,14 @@ export class IntercomClient extends EventEmitter {
     };
 
     return new Promise((resolve, reject) => {
+      if (this.pendingSends.has(messageId)) {
+        reject(new Error(`A request for message '${messageId}' is already pending`));
+        return;
+      }
+      if (this.pendingSends.size >= MAX_PENDING_CLIENT_REQUESTS) {
+        reject(new Error("Too many pending send requests"));
+        return;
+      }
       const wrappedResolve = (result: SendResult) => {
         clearTimeout(timeout);
         resolve(result);
@@ -672,6 +710,14 @@ export class IntercomClient extends EventEmitter {
     }
 
     return new Promise((resolve, reject) => {
+      if (this.pendingSends.has(messageId)) {
+        reject(new Error(`A request for message '${messageId}' is already pending`));
+        return;
+      }
+      if (this.pendingSends.size >= MAX_PENDING_CLIENT_REQUESTS) {
+        reject(new Error("Too many pending send requests"));
+        return;
+      }
       const wrappedResolve = (result: SendResult) => {
         clearTimeout(timeout);
         resolve(result);

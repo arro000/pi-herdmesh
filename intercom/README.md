@@ -1,7 +1,3 @@
-<p>
-  <img src="banner.png" alt="pi-intercom" width="1100">
-</p>
-
 # Pi Intercom
 
 Direct 1:1 messaging between pi sessions on the same machine. Send context, findings, or requests from one session to another — whether you're driving the conversation or letting agents coordinate.
@@ -28,11 +24,17 @@ Each pi session that has `pi-intercom` loaded and enabled connects to a tiny loc
 
 ## Install
 
+Pi-intercom is available either as a standalone package or bundled with Herdmesh.
+
+Standalone:
+
 ```bash
 pi install npm:pi-intercom
 ```
 
-Then restart Pi. The extension auto-connects to the broker on startup and registers the bundled `pi-intercom` skill for common coordination patterns.
+When using [Herdmesh](../README.md), install Herdmesh instead; its package contains this `intercom/` extension, broker, UI, config, extension API, and skill. Do not install a second copy unless you intentionally need a separate version. The bundled package is protocol-compatible with pi-intercom 0.10.2 and preserves the existing `~/.pi/agent/intercom` configuration and broker protocol.
+
+After installation, restart Pi. The extension auto-connects to the broker on startup and registers the bundled `pi-intercom` skill for common coordination patterns.
 
 **Recommended:** Add this snippet to your project's `AGENTS.md` to help agents understand when to coordinate across sessions:
 
@@ -121,13 +123,13 @@ When a message arrives, it appears inline in your chat with the sender's info an
 ```
 **From research** (~/projects/api)
 
-To reply, use the intercom tool: intercom({ action: "reply", message: "..." })
+To reply, use the intercom tool: intercom({ action: "reply", replyTo: "<message-id>", message: "..." })
 
 Found the issue — UserService.validate() doesn't check for null input.
 See auth.ts:142-156.
 ```
 
-The reply hint (enabled by default) points to `intercom({ action: "reply", ... })`, so recipients do not need raw sender or `replyTo` IDs. Idle recipients get a new turn immediately; busy interactive recipients receive the message through Pi's steering queue at the next safe model boundary without aborting the active turn. Attachment content is included in the agent-visible body, and messages are rendered inline and stored in Pi session history.
+The reply hint (enabled by default) includes the exact inbound `replyTo` ID in `intercom({ action: "reply", ... })`, so recipients do not need to reconstruct sender or threading IDs and concurrent asks remain deterministic. Idle recipients get a new turn immediately; busy interactive recipients receive the message through Pi's steering queue at the next safe model boundary without aborting the active turn. Attachment content is included in the agent-visible body, and messages are rendered inline and stored in Pi session history. The complete model-visible inbound rendering—including sender/cwd envelope, reply hint, delivery metadata, message text, and attachments—is bounded to 16 KiB encoded as UTF-8; oversized content ends with an explicit truncation marker, while the complete message and attachments remain in message details for the inline renderer.
 
 ## Workflow: Planner-Worker Coordination
 
@@ -209,12 +211,12 @@ When `replyHint` is enabled (the default), incoming messages include the exact `
 ```
 **From planner** (~/projects/api)
 
-To reply, use the intercom tool: intercom({ action: "reply", message: "..." })
+To reply, use the intercom tool: intercom({ action: "reply", replyTo: "<message-id>", message: "..." })
 
 Only GET/PUT/DELETE — never POST. Max 3 retries with exponential backoff starting at 100ms.
 ```
 
-This matters because the agent receiving the message doesn't need to reconstruct raw `to` and `replyTo` IDs — the hint is right there. Combined with immediate idle triggering and safe busy-turn steering, it enables real back-and-forth conversation without aborting work in progress or delaying messages until they become stale. If the reply happens later instead of in the triggered turn, `intercom({ action: "reply" })` falls back to the single unresolved inbound ask, and `intercom({ action: "pending" })` shows who is still waiting.
+This matters because the agent receiving the message doesn't need to reconstruct raw `to` or `replyTo` IDs—the exact `replyTo` is in the hint, so multiple concurrent asks remain unambiguous. Combined with immediate idle triggering and safe busy-turn steering, it enables real back-and-forth conversation without aborting work in progress or delaying messages until they become stale. If the reply happens later without the hint, `intercom({ action: "reply" })` falls back to the single unresolved inbound ask, and `intercom({ action: "pending" })` shows who is still waiting.
 
 ### `send` vs `ask`
 
@@ -222,13 +224,13 @@ This matters because the agent receiving the message doesn't need to reconstruct
 
 `ask` requires a currently connected recipient, then blocks until it responds (10-minute timeout by default; set `PI_INTERCOM_ASK_TIMEOUT_MS` to a positive millisecond value to change it). If the target is disconnected, `ask` fails immediately; use `send` when queued, non-blocking mailbox delivery is appropriate. The reply comes back as the tool result, so the agent continues in the same turn with full context. No confirmation dialog — if you're asking and waiting, the intent is clear.
 
-`reply` is receiver-side sugar for replying to an inbound ask. In the turn triggered by an incoming intercom ask, `intercom({ action: "reply", message: "..." })` targets that exact sender and message automatically. If you reply later, it falls back to the single unresolved inbound ask. If multiple asks are pending, use `intercom({ action: "pending" })` to inspect them and then call `reply` with `to` to disambiguate.
+`reply` is receiver-side sugar for replying to an inbound ask. The generated hint supplies `replyTo`, targeting that exact sender and message deterministically. Without `replyTo`, the current triggered ask or single unresolved ask remains a compatibility fallback. If multiple asks are pending, use `intercom({ action: "pending" })` and pass the listed message ID as `replyTo`. A `replyTo` value is a message ID, not a session name or the outbound `messageId` of a different message.
 
-The broker keeps a bounded in-memory mailbox for recently disconnected explicitly named sessions. If a lightweight CLI sender asks a long-running session something and exits before the answer, the later `reply` is accepted into that mailbox instead of failing with `Session not found`; a process that reconnects with the same explicit name and directory receives the queued reply. Runtime-only unnamed-session aliases never transfer mailbox ownership, and routing never remaps mail back to its sender. This is per-broker runtime state, not durable storage across broker restarts.
+The broker keeps a bounded in-memory mailbox for recently disconnected explicitly named sessions. If a lightweight CLI sender asks a long-running session something and exits before the answer, the later `reply` is accepted into that mailbox instead of failing with `Session not found`; a process that reconnects with the same explicit name and directory receives the queued reply. Runtime-only unnamed-session aliases never transfer mailbox ownership, and routing never remaps mail back to its sender. This is per-broker runtime state, not durable storage across broker restarts. A compatible live broker is always reused; the mailbox is lost only when an actually revision-incompatible broker is terminated for an implementation upgrade (or the broker otherwise crashes), not when clients merely reconnect or perform health checks. When a Pi session is started in a Herdr-managed pane, pi-intercom detects Herdr's owner marker and steers mailbox mail until the first `agent_start`; this prevents queued inbound mail from triggering a turn before Herdr injects the worker task.
 
 Incoming messages carry diagnostic metadata end to end: stable message ID, sender sequence, sender timestamp, broker receive/delivery timestamps, receiver receive timestamp, and injection timestamp. Connected interactive receivers emit `receiver_received`, `acknowledged`, and `injected` as they hand messages to Pi; duplicate IDs are acknowledged but injected at most once per receiving session. Broker mailbox delivery for temporarily disconnected targets can still report queued delivery. If an `ask` times out, the timeout names the message ID and last known delivery state. Timeout is not cancellation: an injected or broker-queued message may remain actionable unless an explicit cancellation path says otherwise.
 
-Cancellation is explicit: call `intercom({ action: "cancel", messageId })` to request cancellation of a message you originally sent. Connected interactive messages are injected immediately, so the receiver normally reports `cancellation_requested` rather than pretending it removed work from a private queue. Supersede is also explicit: pass `supersedes: "old-message-id"` on a new `send` or `ask`. The broker only allows same sender → same receiver supersedes, marks the old message `superseded`, and sends the replacement with a new ID; an already-steered old message may still be processed. Retries are never automatic; a retry should be a new authored message, optionally linked with `retryOf`.
+Cancellation is explicit: keep the sender result's `messageId`, then call `intercom({ action: "cancel", messageId: "<message-id>" })` to request cancellation of a message you originally sent. `cancel` is not a way to undo an already injected agent turn: `cancellationState: "removed"` means queued mail was removed before injection, while `requested` is advisory and the receiver may still process the message. `delivered: true` only means the broker processed the cancellation command. Connected interactive messages are injected immediately, so the receiver normally reports a cancellation request rather than pretending it removed work from a private queue. Supersede is also explicit: pass `supersedes: "old-message-id"` on a new `send` or `ask`. The broker only allows same sender → same receiver supersedes, marks the old message `superseded`, and sends the replacement with a new ID; an already-steered old message may still be processed. Retries are never automatic; a retry should be a new authored message, optionally linked with `retryOf`.
 
 The planner typically uses `send`. If you prefer manual approval for outgoing non-reply messages, turn on `confirmSend: true`. The worker uses `ask` for everything (no confirmation needed, gets answers inline), so it can operate autonomously either way.
 
@@ -313,7 +315,7 @@ Child index: 0
 Which API should I use?
 ```
 
-Reply hints work the same as regular `intercom` ask/reply flows. The supervisor can reply with `intercom({ action: "reply", message: "..." })` and the subagent receives the answer as the tool result.
+Reply hints work the same as regular `intercom` ask/reply flows. The supervisor should follow the hint and pass its exact `replyTo` message ID: `intercom({ action: "reply", replyTo: "<message-id>", message: "..." })`; the subagent receives the answer as the tool result. Omitting `replyTo` remains a fallback only when the active or sole pending ask is unambiguous.
 
 For `interview_request`, the supervisor message includes the structured questions plus a fenced JSON answer example using this stable shape:
 
@@ -336,8 +338,8 @@ The supervisor can reply with plain JSON or a fenced `json` block. If the reply 
 |-----------|------|-------------|
 | `action` | string | `"list"`, `"list-cwd"`, `"send"`, `"ask"`, `"reply"`, `"pending"`, `"status"`, or `"cancel"` |
 | `to` | string | Target session name or ID. Without `cwd`, send/ask resolve it globally. With `cwd`, send/ask require the target to be in that directory. Also disambiguates reply. |
-| `message` | string | Message text (for send/ask/reply) |
-| `attachments` | array | Optional `file`, `snippet`, or `context` attachments |
+| `message` | string | Message text (for send/ask/reply), limited to 32 KiB encoded as UTF-8 |
+| `attachments` | array | Up to 8 optional `file`, `snippet`, or `context` attachments; combined attachment content is limited to 64 KiB encoded as UTF-8 |
 | `replyTo` | string | Optional message ID for threading or replying to an `ask` |
 | `messageId` | string | Optional explicit message ID for send/ask, or required message ID for `cancel` |
 | `supersedes` | string | Optional previous message ID that this send/ask explicitly replaces |
@@ -370,11 +372,13 @@ Only registered in sessions where `pi-subagents` supplied the required child bri
 
 **`ask`** — Requires a currently connected recipient, sends a message, and waits for the recipient to reply (10-minute timeout by default; configurable with `PI_INTERCOM_ASK_TIMEOUT_MS`). A disconnected target fails immediately rather than queueing a blocking request. The reply is returned as the tool result. No confirmation dialog. Only one pending `ask` is allowed per session at a time. Use this when the agent needs the answer to continue working. The same `to`, `cwd`, and `openProjectPaneIfMissing` targeting rules apply.
 
-**`reply`** — Replies to the current intercom-triggered message if there is one. Otherwise it falls back to the single unresolved inbound ask. If multiple asks are pending, pass `to` or inspect them with `pending` first. Under the hood this is still a normal `send` with the exact `replyTo` value.
+Successful `send`, `ask`, and `reply` results include a compact delivery summary with the complete stable `messageId`, `deliveryState`, and numeric `sentAt`/`deliveredAt` timestamps (and `receiptAt` when already available). For offline mailbox mail, `deliveryState` is `queued` (and `delivered` remains true for compatibility because the broker accepted it); it is not rendered as socket-delivered. The summary is intentionally not a full message envelope. Keep the ID from a sender result to request cancellation later: `intercom({ action: "cancel", messageId: "..." })`.
+
+**`reply`** — Replies to the ask selected by `replyTo`. If `replyTo` is omitted, it falls back to the current intercom-triggered ask or the single unresolved inbound ask. If multiple asks are pending, inspect them with `pending` and pass the desired message ID as `replyTo`. Under the hood this is still a normal `send` with exact threading.
 
 **`pending`** — Lists unresolved inbound asks with sender, message ID, elapsed time, and a short preview. Useful when replying after the original triggered turn.
 
-**`cancel`** — Requests cancellation of a message previously sent by the current session. Queued messages are removed before injection; already-injected messages receive a visible cancellation request.
+**`cancel`** — Requests cancellation of a message previously sent by the current session. Results include `cancellationState`: `removed` means the broker definitely removed queued mail before injection; `requested` is advisory because an already-delivered/injected message may still be processed; `not_cancellable` means the recipient is gone or the delivery route is no longer actionable; `unknown` means no retained message/route exists; and `wrong_sender` means the message belongs to another sender. `delivered` remains a compatibility boolean indicating that the broker processed the cancellation command, not that work was undone.
 
 **`status`** — Shows connection status, session ID, and total count of active sessions (including the current session).
 
@@ -497,7 +501,7 @@ The broker is a standalone TypeScript process that manages session registration 
 
 Messages use length-prefixed JSON over a local socket/pipe transport (4-byte length + JSON payload) to handle fragmentation properly. The protocol includes request correlation for session listing, explicit delivery failures, validation for malformed or out-of-order messages, a frame-size cap, per-connection local rate limiting, and no-op presence coalescing.
 
-Session IDs are the trusted addressing key. Duplicate names remain allowed for same-user workflows, but sends to ambiguous names fail and users should target the stable session ID shown by `list`/`status` in trust-sensitive flows. Mail queued for a disconnected session is redelivered to a session that reconnects under the same session ID, or to a session that matches both its explicit name and its directory, so a same-named session in a different project never inherits another project's queued messages. Runtime-only `subagent-chat-...` aliases are excluded from name-based mailbox reconnection, and a disconnected mailbox is never remapped to the sender. Set `PI_INTERCOM_STABLE_ID` or `stableId` in `config.json` to pin a session's intercom ID across full process relaunches; `config.json` is machine-global, so a fixed `stableId` there applies to every session on the machine and the newest registration takes over that identity. The broker owns local trust metadata such as `trustedLocal`; `peerUid` is reserved for runtimes that can expose real peer credentials and is left unset otherwise. Client-supplied cwd/model/pid/status are display metadata, not authentication.
+Session IDs are the trusted addressing key. Duplicate names remain allowed for same-user workflows, but sends to ambiguous names fail and users should target the stable session ID shown by `list`/`status` in trust-sensitive flows. Mail queued for a disconnected session is redelivered to a session that reconnects under the same session ID, or to a session that matches both its explicit name and its directory, so a same-named session in a different project never inherits another project's queued messages. Runtime-only `subagent-chat-...` aliases are excluded from name-based mailbox reconnection, and a disconnected mailbox is never remapped to the sender. Set `PI_INTERCOM_STABLE_ID` or `stableId` in `config.json` to pin a session's intercom ID across full process relaunches; `config.json` is machine-global, so a fixed `stableId` there applies to every session on the machine and the newest registration takes over that identity. The broker owns local trust metadata such as `trustedLocal`; `peerUid` is reserved for runtimes that can expose real peer credentials and is left unset otherwise. Client-supplied cwd/model/pid/status are display metadata, not authentication. Broker roster entries also expose optional `connectedAt` (a broker-assigned timestamp for the current authenticated socket registration); `listTransient({ cwd, timeoutMs })` returns full `SessionInfo` entries, including `id`, `name`, `cwd`, and `connectedAt` for identity-safe peer-group readiness.
 
 Async extension work (startup, inbound flushes, reconnects, overlays, and relays) no-ops if the session shuts down or reloads before it settles.
 
@@ -517,7 +521,7 @@ Supported `config.json` keys include `stableId` for restart-stable addressing, `
 
 **Auto-spawn with file lock.** The broker starts on first connection and exits after 5 seconds idle. There is no daemon to manage. A spawn lock file, keyed by PID and timestamp, prevents duplicate brokers when multiple sessions start at once.
 
-**`ask` stays client-side.** The broker still routes plain messages; it does not have a special request/response mode for `ask`. The client waits for a matching reply before it triggers a new turn, then returns that reply as the tool result. Reply hints make that flow practical by showing the recipient the exact `send` call to use. Separately, `list` / `sessions` now carry a `requestId` so a delayed session-list reply cannot be mistaken for a newer one.
+**`ask` stays client-side.** The broker still routes plain messages; it does not have a special request/response mode for `ask`. The client waits for a matching reply before it triggers a new turn, then returns that reply as the tool result. Reply hints make that flow practical by showing the recipient the exact `reply` call and `replyTo` message ID to use. Separately, `list` / `sessions` now carry a `requestId` so a delayed session-list reply cannot be mistaken for a newer one.
 
 ## pi-intercom vs pi-messenger
 

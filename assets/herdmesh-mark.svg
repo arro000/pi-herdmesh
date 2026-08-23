@@ -1,22 +1,40 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 180" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 180" role="img" aria-labelledby="title desc" focusable="false">
   <title id="title">Herdmesh</title>
-  <desc id="desc">Connected agent nodes forming an H beside the Herdmesh wordmark</desc>
-  <style>.ink{fill:#0F172A}@media(prefers-color-scheme:dark){.ink{fill:#F8FAFC}}</style>
+  <desc id="desc">A geometric H made from connected agent nodes beside the Herdmesh wordmark</desc>
+  <style>
+    .ink { fill: #0B1020; }
+    .ink-stroke { stroke: #0B1020; }
+    @media (prefers-color-scheme: dark) {
+      .ink { fill: #F8FAFC; }
+      .ink-stroke { stroke: #F8FAFC; }
+    }
+  </style>
   <defs>
-    <linearGradient id="mesh" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#8B5CF6"/>
-      <stop offset="1" stop-color="#22D3EE"/>
+    <linearGradient id="mesh-gradient" x1="30" y1="28" x2="140" y2="152" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#7C3AED"/>
+      <stop offset="1" stop-color="#06B6D4"/>
     </linearGradient>
   </defs>
-  <g fill="none" stroke="url(#mesh)" stroke-width="10" stroke-linecap="round">
-    <path d="M45 38v104M135 38v104M45 90h90"/>
-    <path d="M45 38l45 52 45-52M45 142l45-52 45 52" opacity=".42" stroke-width="4"/>
+
+  <!-- A dark/light edge keeps the mark legible when the gradient meets its background. -->
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <g class="ink-stroke" stroke-width="14">
+      <path d="M40 38V142M130 38V142M40 90H130"/>
+      <path d="M40 38L85 90L130 38M40 142L85 90L130 142" opacity=".42" stroke-width="5"/>
+    </g>
+    <g stroke="url(#mesh-gradient)">
+      <path d="M40 38V142M130 38V142M40 90H130" stroke-width="9"/>
+      <path d="M40 38L85 90L130 38M40 142L85 90L130 142" opacity=".55" stroke-width="3"/>
+    </g>
   </g>
-  <g class="ink">
-    <circle cx="45" cy="38" r="14"/><circle cx="135" cy="38" r="14"/>
-    <circle cx="45" cy="142" r="14"/><circle cx="135" cy="142" r="14"/>
-    <circle cx="90" cy="90" r="16" fill="#8B5CF6"/>
+  <g>
+    <circle class="ink" cx="40" cy="38" r="12"/>
+    <circle class="ink" cx="130" cy="38" r="12"/>
+    <circle class="ink" cx="40" cy="142" r="12"/>
+    <circle class="ink" cx="130" cy="142" r="12"/>
+    <circle class="ink-stroke" cx="85" cy="90" r="15" fill="url(#mesh-gradient)" stroke-width="4"/>
   </g>
-  <text class="ink" x="175" y="108" font-family="ui-sans-serif, system-ui, sans-serif" font-size="64" font-weight="750" letter-spacing="-2">herdmesh</text>
-  <text x="178" y="140" fill="#64748B" font-family="ui-monospace, monospace" font-size="16" letter-spacing="2">VISIBLE PI SUBAGENTS</text>
+
+  <text class="ink" x="170" y="111" font-family="Arial, Helvetica, sans-serif" font-size="62" font-weight="700" letter-spacing="-1">herdmesh</text>
+  <text class="ink" x="173" y="140" font-family="Arial, Helvetica, sans-serif" font-size="13" font-weight="700" letter-spacing="1.6">VISIBLE PI SUBAGENTS</text>
 </svg>

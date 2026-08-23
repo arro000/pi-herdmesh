@@ -79,18 +79,19 @@ intercom({ action: "list" })
 When responding to an inbound ask, prefer `reply` instead of reconstructing raw IDs:
 
 ```typescript
-// In the turn triggered by the ask:
+// Follow the generated hint; it contains the exact inbound message ID:
 intercom({
   action: "reply",
+  replyTo: "<message-id>",
   message: "Use exponential backoff starting at 100ms."
 })
 
-// If replying later and there might be more than one pending ask:
+// If replying later and the ID is no longer in context:
 intercom({ action: "pending" })
-intercom({ action: "reply", to: "planner", message: "Use exponential backoff starting at 100ms." })
+intercom({ action: "reply", replyTo: "<listed-message-id>", message: "Use exponential backoff starting at 100ms." })
 ```
 
-`reply` still preserves exact threading under the hood by sending the response with the original `replyTo` value.
+Prefer explicit `replyTo`: it preserves exact threading when several asks are pending. Omitting it remains a compatibility fallback for the active or sole pending ask.
 
 ### Pattern 4: Broadcast to Multiple Workers
 

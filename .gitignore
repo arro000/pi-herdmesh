@@ -1,4 +1,7 @@
 node_modules/
 .pi/runtime/
+.pi/runtime/production-loop/
+.pi/runtime/production-loop/memory.md
+scripts/production-loop.sh
 *.log
 .DS_Store

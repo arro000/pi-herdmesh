@@ -32,6 +32,17 @@ export interface ProjectPaneLaunch {
   herdrVersion: string;
 }
 
+// Keep cleanup capability out of the public launch shape/details payload while
+// allowing readiness failures to close a pane created for an intercom send.
+const projectPaneCleanups = new WeakMap<ProjectPaneLaunch, () => Promise<void>>();
+
+export async function closeProjectPane(launch: ProjectPaneLaunch): Promise<void> {
+  const cleanup = projectPaneCleanups.get(launch);
+  if (!cleanup) return;
+  projectPaneCleanups.delete(launch);
+  await cleanup();
+}
+
 export interface ProjectTargetResolution {
   kind: "found" | "missing";
   session?: SessionInfo;
@@ -249,7 +260,11 @@ export async function openProjectPane(input: {
     throw new Error(formatHerdrError(started.error));
   }
 
-  return { paneId, projectRoot, command, herdrVersion: detected.data.versionText };
+  const launch: ProjectPaneLaunch = { paneId, projectRoot, command, herdrVersion: detected.data.versionText };
+  projectPaneCleanups.set(launch, async () => {
+    await client.run(["pane", "close", paneId], { timeoutMs: 5_000 });
+  });
+  return launch;
 }
 
 export async function waitForProjectSession(client: ListSessionsClient, input: {

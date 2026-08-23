@@ -1,19 +1,21 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync,
-  copyFileSync,
-  existsSync,
   fsyncSync,
-  mkdirSync,
   openSync,
-  readFileSync,
   renameSync,
-  rmSync,
-  writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
+import { ensureRuntimeDirectory, isUnsafeRuntimePath, readRuntimeFile, removeRuntimeFile, writeRuntimeFile } from "./safe-files.ts";
 
 const MAX_STATE_BYTES = 64 * 1024;
+/** Maximum number of namespace states retained in the in-process cache. */
+export const MAX_CACHED_EXTENSION_STATES = 256;
+/** Idle cache entries are reloaded from the durable envelope after this period. */
+export const EXTENSION_STATE_CACHE_RETENTION_MS = 60 * 60 * 1000;
+const NAMESPACE_PATTERN = /^[a-z0-9][a-z0-9._/-]{0,63}$/;
+
+type CachedState = { revision: number; payload: unknown; lastAccessAt: number };
 
 interface StateEnvelope {
   formatVersion: 1;
@@ -48,12 +50,37 @@ function payloadHash(payloadJson: string): string {
 }
 
 export class ExtensionStateManager {
-  private readonly states = new Map<string, { revision: number; payload: unknown }>();
+  private readonly states = new Map<string, CachedState>();
   private readonly stateDir: string;
 
   constructor(runtimeDir: string) {
+    ensureRuntimeDirectory(runtimeDir);
     this.stateDir = join(runtimeDir, "extension-state");
-    mkdirSync(this.stateDir, { recursive: true, mode: 0o700 });
+    ensureRuntimeDirectory(this.stateDir);
+  }
+
+  private isValidNamespace(namespace: string): boolean {
+    return NAMESPACE_PATTERN.test(namespace);
+  }
+
+  /** Prune idle entries first, then oldest entries, while retaining the active namespace. */
+  private pruneStates(now = Date.now(), preserveNamespace?: string): void {
+    for (const [namespace, state] of this.states) {
+      if (namespace !== preserveNamespace && now - state.lastAccessAt > EXTENSION_STATE_CACHE_RETENTION_MS) {
+        this.states.delete(namespace);
+      }
+    }
+    while (this.states.size > MAX_CACHED_EXTENSION_STATES) {
+      const oldest = this.states.keys().next().value;
+      if (typeof oldest !== "string") break;
+      if (oldest === preserveNamespace) {
+        const next = this.states.keys().next();
+        if (next.done) break;
+        this.states.delete(next.value as string);
+      } else {
+        this.states.delete(oldest);
+      }
+    }
   }
 
   private statePath(namespace: string): string {
@@ -66,10 +93,8 @@ export class ExtensionStateManager {
   }
 
   private readEnvelope(filePath: string, namespace: string): StateEnvelope | null {
-    if (!existsSync(filePath)) return null;
-
     try {
-      const content = readFileSync(filePath, "utf8");
+      const content = readRuntimeFile(filePath);
       const value: unknown = JSON.parse(content);
       if (!value || typeof value !== "object" || Array.isArray(value)) return null;
 
@@ -102,25 +127,40 @@ export class ExtensionStateManager {
         payloadSha256,
         payload: envelope.payload,
       };
-    } catch {
+    } catch (error) {
+      if (isUnsafeRuntimePath(error)) throw error;
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
       return null;
     }
   }
 
   loadState(namespace: string): { revision: number; payload: unknown } | null {
+    if (!this.isValidNamespace(namespace)) return null;
+    const now = Date.now();
+    this.pruneStates(now);
     const cached = this.states.get(namespace);
-    if (cached) return cached;
+    if (cached) {
+      cached.lastAccessAt = now;
+      // Map insertion order is the deterministic LRU order used by pruning.
+      this.states.delete(namespace);
+      this.states.set(namespace, cached);
+      return { revision: cached.revision, payload: cached.payload };
+    }
 
     const envelope = this.readEnvelope(this.statePath(namespace), namespace)
       ?? this.readEnvelope(this.backupPath(namespace), namespace);
     if (!envelope) return null;
 
-    const state = { revision: envelope.revision, payload: envelope.payload };
+    const state = { revision: envelope.revision, payload: envelope.payload, lastAccessAt: now };
     this.states.set(namespace, state);
-    return state;
+    this.pruneStates(now, namespace);
+    return { revision: state.revision, payload: state.payload };
   }
 
   commitState(namespace: string, expectedRevision: number, payload: unknown): StateCommitResult {
+    if (!this.isValidNamespace(namespace)) {
+      return { committed: false, revision: 0, reason: "Invalid namespace" };
+    }
     const payloadJson = serializePayload(payload);
     const current = this.loadState(namespace);
     const currentRevision = current?.revision ?? 0;
@@ -157,7 +197,7 @@ export class ExtensionStateManager {
     const tempPath = `${statePath}.tmp.${process.pid}.${randomUUID()}`;
 
     try {
-      writeFileSync(tempPath, JSON.stringify(envelope), { mode: 0o600 });
+      writeRuntimeFile(tempPath, JSON.stringify(envelope), { mode: 0o600 });
       const file = openSync(tempPath, "r");
       try {
         fsyncSync(file);
@@ -166,7 +206,7 @@ export class ExtensionStateManager {
       }
 
       if (this.readEnvelope(statePath, namespace)) {
-        copyFileSync(statePath, backupPath);
+        writeRuntimeFile(backupPath, readRuntimeFile(statePath), { mode: 0o600 });
       }
       renameSync(tempPath, statePath);
 
@@ -181,17 +221,20 @@ export class ExtensionStateManager {
         // Directory fsync is unavailable on some platforms.
       }
 
-      const state = { revision: envelope.revision, payload };
+      const state = { revision: envelope.revision, payload, lastAccessAt: Date.now() };
+      this.states.delete(namespace);
       this.states.set(namespace, state);
+      this.pruneStates(state.lastAccessAt, namespace);
       return { committed: true, revision: envelope.revision };
-    } catch {
+    } catch (error) {
+      if (isUnsafeRuntimePath(error)) throw error;
       return { committed: false, revision: currentRevision, reason: "Failed to persist extension state" };
     } finally {
-      rmSync(tempPath, { force: true });
+      removeRuntimeFile(tempPath);
     }
   }
 
   getCurrentRevision(namespace: string): number {
-    return this.loadState(namespace)?.revision ?? 0;
+    return this.isValidNamespace(namespace) ? (this.loadState(namespace)?.revision ?? 0) : 0;
   }
 }

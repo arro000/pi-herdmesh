@@ -10,6 +10,8 @@ export interface SessionInfo {
   pid: number;
   startedAt: number;
   lastActivity: number;
+  /** Broker-assigned timestamp for this authenticated socket registration. */
+  connectedAt?: number;
   status?: string;
   peerUid?: number;
   trustedLocal?: boolean;
@@ -49,6 +51,8 @@ export interface Attachment {
 }
 
 export type MessageReceiptStatus = "receiver_received" | "queued" | "injected" | "acknowledged" | "expired" | "cancelled" | "superseded" | "cancellation_requested";
+export type DeliveryState = "delivered" | "queued";
+export type CancellationState = "removed" | "requested" | "not_cancellable" | "unknown" | "wrong_sender";
 
 export interface MessageReceipt {
   messageId: string;
@@ -110,8 +114,8 @@ export type BrokerMessage =
   | { type: "session_joined"; session: SessionInfo }
   | { type: "session_left"; sessionId: string }
   | { type: "error"; error: string }
-  | { type: "delivered"; messageId: string }
-  | { type: "delivery_failed"; messageId: string; reason: string }
+  | { type: "delivered"; messageId: string; deliveryState?: DeliveryState; cancellationState?: CancellationState }
+  | { type: "delivery_failed"; messageId: string; reason: string; cancellationState?: CancellationState }
   | { type: "message_receipt"; from: SessionInfo; receipt: MessageReceipt }
   | { type: "message_control"; from: SessionInfo; control: MessageControl }
   | { type: "extension_owner"; namespace: string; ownerId?: string; ownerEpoch?: string }

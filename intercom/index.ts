@@ -10,7 +10,7 @@ import { ComposeOverlay, type ComposeResult } from "./ui/compose.ts";
 import { InlineMessageComponent } from "./ui/inline-message.ts";
 import { getAskTimeoutMs, loadConfig, type IntercomConfig } from "./config.ts";
 import { EXTENSION_BUS_FEATURE } from "./types.ts";
-import type { Attachment, BrokerMessage, Message, MessageControl, MessageReceiptStatus, SessionInfo, SessionRegistration } from "./types.ts";
+import type { Attachment, BrokerMessage, CancellationState, DeliveryState, Message, MessageControl, MessageReceiptStatus, SessionInfo, SessionRegistration } from "./types.ts";
 import {
   INTERCOM_EXTENSION_REGISTER_EVENT,
   INTERCOM_EXTENSION_REGISTRY_READY_EVENT,
@@ -21,16 +21,92 @@ import {
   type IntercomExtensionState,
 } from "./extension-api.ts";
 import { ReplyTracker } from "./reply-tracker.ts";
+import { existsSync, readFileSync } from "node:fs";
 import { resolve as resolvePath } from "node:path";
 import { sameCwd } from "./cwd.ts";
-import { formatContextUsage } from "./format-context.ts";
-import { openProjectPane, resolveTargetInCwd, waitForProjectSession, type ProjectPaneLaunch } from "./project-agent.ts";
+import {
+  INTERCOM_MAX_ATTACHMENTS,
+  INTERCOM_MAX_ATTACHMENT_LANGUAGE_BYTES,
+  INTERCOM_MAX_ATTACHMENT_NAME_BYTES,
+  INTERCOM_MAX_TEXT_BYTES,
+  INTERCOM_MODEL_VISIBLE_CONTEXT_MAX_BYTES,
+  INTERCOM_SUMMARY_MAX_LINES,
+  INTERCOM_SUMMARY_MAX_LIST_ROWS,
+  INTERCOM_SUMMARY_MAX_PENDING_ROWS,
+  compactIntercomStructuredReply,
+  renderIntercomModelVisibleMessage,
+  renderIntercomSummary,
+  truncateIntercomUtf8,
+  validateIntercomActionInput,
+} from "./input-limits.ts";
+import {
+  duplicateSessionNames,
+  firstTextContent,
+  formatInboundDeliveryMetadata,
+  formatMessageTimestamp,
+  formatSessionLabel,
+  formatSessionListRow,
+  previewText,
+  sessionIdPrefixes,
+} from "./presentation.ts";
+import { closeProjectPane, openProjectPane, resolveTargetInCwd, waitForProjectSession, type ProjectPaneLaunch } from "./project-agent.ts";
 
 const SUBAGENT_CONTROL_INTERCOM_EVENT = "subagent:control-intercom";
 const SUBAGENT_RESULT_INTERCOM_EVENT = "subagent:result-intercom";
 const SUBAGENT_RESULT_INTERCOM_DELIVERY_EVENT = "subagent:result-intercom-delivery";
 const INBOUND_MESSAGE_DEDUPE_MAX = 1000;
 const INBOUND_MESSAGE_DEDUPE_RETENTION_MS = 60 * 60 * 1000;
+/** Keep receipt diagnostics bounded; old entries can always be re-created by a new send. */
+export const MAX_OUTBOUND_RECEIPTS = 1024;
+export const OUTBOUND_RECEIPT_RETENTION_MS = 60 * 60 * 1000;
+export type OutboundReceipt = { status: MessageReceiptStatus; timestamp: number; detail?: string };
+const PENDING_RECEIPT_STATUSES = new Set<MessageReceiptStatus>([
+  "queued",
+  "receiver_received",
+  "injected",
+  "cancellation_requested",
+]);
+
+/**
+ * Deterministically prune receipt diagnostics. The active waiter is retained
+ * for timeout/cancel reporting; pending wire states are retained until the
+ * hard size bound requires their oldest entries to yield.
+ */
+export function pruneOutboundReceipts(
+  receipts: Map<string, OutboundReceipt>,
+  now = Date.now(),
+  currentMessageId?: string,
+): void {
+  for (const [messageId, receipt] of receipts) {
+    const protectedReceipt = messageId === currentMessageId || PENDING_RECEIPT_STATUSES.has(receipt.status);
+    if (!protectedReceipt && now - receipt.timestamp > OUTBOUND_RECEIPT_RETENTION_MS) {
+      receipts.delete(messageId);
+    }
+  }
+  while (receipts.size > MAX_OUTBOUND_RECEIPTS) {
+    let evictionCandidate: string | undefined;
+    // Prefer evicting the oldest terminal receipt. Pending/current entries
+    // are useful to delivery summaries and cancellation handling.
+    for (const [messageId, receipt] of receipts) {
+      if (messageId !== currentMessageId && !PENDING_RECEIPT_STATUSES.has(receipt.status)) {
+        evictionCandidate = messageId;
+        break;
+      }
+    }
+    // A flood of pending receipts must still obey the hard bound. The current
+    // waiter is the one exception because its timeout path reads it.
+    if (!evictionCandidate) {
+      for (const messageId of receipts.keys()) {
+        if (messageId !== currentMessageId) {
+          evictionCandidate = messageId;
+          break;
+        }
+      }
+    }
+    if (!evictionCandidate) break;
+    receipts.delete(evictionCandidate);
+  }
+}
 const DEFAULT_UNNAMED_SESSION_ALIAS_PREFIX = "subagent-chat";
 const SUBAGENT_ORCHESTRATOR_TARGET_ENV = "PI_SUBAGENT_ORCHESTRATOR_TARGET";
 const SUBAGENT_ORCHESTRATOR_SESSION_ID_ENV = "PI_SUBAGENT_ORCHESTRATOR_SESSION_ID";
@@ -376,35 +452,6 @@ function parseStructuredSupervisorReply(text: string, interview: SupervisorInter
     return { error: getErrorMessage(error) };
   }
 }
-function duplicateSessionNames(sessions: SessionInfo[]): Set<string> {
-  return new Set(
-    sessions
-      .map(s => s.name?.toLowerCase())
-      .filter((name): name is string => Boolean(name))
-      .filter((name, index, names) => names.indexOf(name) !== index)
-  );
-}
-function sessionIdPrefixes(sessions: SessionInfo[]): Map<string, string> {
-  const prefixes = new Map<string, string>();
-  for (const session of sessions) {
-    let longestSharedPrefix = 0;
-    for (const other of sessions) {
-      if (other.id === session.id) {
-        continue;
-      }
-      let length = 0;
-      while (length < session.id.length && session.id[length] === other.id[length]) {
-        length += 1;
-      }
-      longestSharedPrefix = Math.max(longestSharedPrefix, length);
-    }
-    const minimumLength = Math.max(8, longestSharedPrefix + 1);
-    const groupBoundary = session.id.indexOf("-", minimumLength);
-    const length = groupBoundary === -1 ? minimumLength : groupBoundary;
-    prefixes.set(session.id, session.id.slice(0, length));
-  }
-  return prefixes;
-}
 function parseSubagentIntercomPayload(payload: unknown): { to: string; message: string; requestId?: string } | null {
   if (typeof payload !== "object" || payload === null) {
     return null;
@@ -437,52 +484,20 @@ function resolveConfiguredIntercomSessionId(piSessionId: string, config: Interco
 function formatIntercomContactSnippet(sessionId: string): string {
   return `Use pi-intercom: intercom({ action: "send", to: "${sessionId}", message: "..." })`;
 }
-function formatSessionLabel(session: SessionInfo, duplicates: Set<string>): string {
-  if (!session.name) {
-    return session.id;
+function isManagedWorkerStartup(cwd: string): boolean {
+  const paneId = process.env.HERDR_PANE_ID?.trim();
+  if (!paneId) return false;
+  const safePaneId = paneId.replace(/[^A-Za-z0-9_.-]/g, "_");
+  const ownerPath = resolvePath(cwd, ".pi", "runtime", `herdmesh-owner-${safePaneId}.json`);
+  if (!existsSync(ownerPath)) return false;
+  try {
+    const marker = JSON.parse(readFileSync(ownerPath, "utf8")) as { managedWorker?: unknown };
+    return marker.managedWorker === true;
+  } catch {
+    return false;
   }
-  return duplicates.has(session.name.toLowerCase())
-    ? `${session.name} (${session.id.slice(0, 8)})`
-    : session.name;
 }
-function formatSessionListRow(session: SessionInfo, currentCwd: string, isSelf: boolean, idPrefix: string): string {
-  const name = session.name || "Unnamed session";
-  const tags = [isSelf ? "self" : session.cwd === currentCwd ? "same cwd" : undefined, session.status]
-    .filter((tag): tag is string => Boolean(tag));
-  const suffix = tags.length ? ` [${tags.join(", ")}]` : "";
-  return `• ${name} (${idPrefix}) — ${session.cwd} (${session.model}${formatContextUsage(session)})${suffix}`;
-}
-function previewText(value: unknown, maxLength = 72): string | undefined {
-  if (typeof value !== "string") {
-    return undefined;
-  }
-  const normalized = value.replace(/\s+/g, " ").trim();
-  if (!normalized) {
-    return undefined;
-  }
-  return normalized.length > maxLength ? `${normalized.slice(0, maxLength - 1)}…` : normalized;
-}
-function firstTextContent(result: { content?: Array<{ type: string; text?: string }> }): string {
-  return result.content?.find((item) => item.type === "text" && typeof item.text === "string")?.text?.replace(/\*\*/g, "") ?? "";
-}
-function formatMessageTimestamp(timestamp: number | undefined): string | undefined {
-  return typeof timestamp === "number" && Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : undefined;
-}
-function formatInboundDeliveryMetadata(message: Message): string {
-  const parts = [`id ${message.id}`];
-  if (typeof message.senderSequence === "number") parts.push(`seq ${message.senderSequence}`);
-  if (message.supersedes) parts.push(`supersedes ${message.supersedes}`);
-  if (message.retryOf) parts.push(`retry of ${message.retryOf}`);
-  const sentAt = formatMessageTimestamp(message.timestamp);
-  if (sentAt) parts.push(`sent ${sentAt}`);
-  const brokerDeliveredAt = formatMessageTimestamp(message.brokerDeliveredAt);
-  if (brokerDeliveredAt) parts.push(`broker delivered ${brokerDeliveredAt}`);
-  const receiverReceivedAt = formatMessageTimestamp(message.receiverReceivedAt);
-  if (receiverReceivedAt) parts.push(`receiver received ${receiverReceivedAt}`);
-  const injectedAt = formatMessageTimestamp(message.injectedAt);
-  if (injectedAt) parts.push(`injected ${injectedAt}`);
-  return parts.join(" · ");
-}
+
 function getNamePollMs(): number {
   const configured = process.env[NAME_POLL_MS_ENV];
   if (configured !== undefined) {
@@ -522,10 +537,17 @@ export default function piIntercomExtension(pi: ExtensionAPI) {
   let runtimeStarted = false;
   let runtimeGeneration = 0;
   let agentRunning = false;
+  // Herdr writes this marker before starting a worker pane, so mailbox mail
+  // flushed during Pi startup cannot trigger a turn before the Herd task is
+  // injected. The first agent_start marks that task boundary as passed.
+  let managedStartupPending = false;
   const activeTools = new Map<string, string>();
   const replyTracker = new ReplyTracker();
   const seenInboundMessages = new Map<string, number>();
-  const latestOutboundReceipts = new Map<string, { status: MessageReceiptStatus; timestamp: number; detail?: string }>();
+  const latestOutboundReceipts = new Map<string, OutboundReceipt>();
+  function pruneLatestOutboundReceipts(now = Date.now()): void {
+    pruneOutboundReceipts(latestOutboundReceipts, now, replyWaiter?.replyTo);
+  }
   function dismissIncomingAsk(messageId: string): void {
     replyTracker.dismissPendingAsk(messageId);
   }
@@ -560,6 +582,16 @@ export default function piIntercomExtension(pi: ExtensionAPI) {
     }
   }
   function handleMessageControl(control: MessageControl): void {
+    // BrokerMessage validation normally guarantees this shape and the broker
+    // is the authority for who may control a message. Keep this defensive
+    // check narrow: malformed controls must not retract local state. A valid
+    // broker control still gets its receipt even when this runtime has already
+    // evicted the message's local reply tracking.
+    if (!control.messageId || (control.action !== "cancel" && control.action !== "supersede")) {
+      return;
+    }
+    // This only dismisses an ask context; ordinary turn contexts and unknown
+    // IDs are intentionally left untouched by ReplyTracker.
     replyTracker.dismissPendingAsk(control.messageId);
     if (control.action === "cancel") {
       emitMessageReceipt(control.messageId, "cancellation_requested", "message may already be injected or processed");
@@ -568,11 +600,47 @@ export default function piIntercomExtension(pi: ExtensionAPI) {
     emitMessageReceipt(control.messageId, "superseded", control.supersededBy ? `superseded by ${control.supersededBy}` : undefined);
   }
   function latestDeliveryState(messageId: string | null, fallback: string): string {
+    pruneLatestOutboundReceipts();
     if (!messageId) {
       return fallback;
     }
     const receipt = latestOutboundReceipts.get(messageId);
     return receipt ? receipt.status : fallback;
+  }
+  /**
+   * Keep outbound tool results useful without exposing the complete message
+   * envelope. The message timestamp is captured immediately before send and
+   * deliveredAt is the broker acknowledgement time; receiptAt is included when
+   * the receiver has already reported a state by the time the tool returns.
+   */
+  function outboundDeliveryDetails(messageId: string, sentAt: number, delivered: boolean, fallbackState: string, brokerDeliveryState?: DeliveryState, cancellationState?: CancellationState): {
+    messageId: string;
+    delivered: boolean;
+    deliveryState: string;
+    sentAt: number;
+    deliveredAt?: number;
+    receiptAt?: number;
+    cancellationState?: CancellationState;
+  } {
+    pruneLatestOutboundReceipts();
+    const receipt = latestOutboundReceipts.get(messageId);
+    return {
+      messageId,
+      delivered,
+      // The broker state is authoritative for the initial result. Receiver
+      // receipts are still shown when they arrive, but must not turn queued
+      // mailbox acceptance into a false socket-delivered claim.
+      deliveryState: brokerDeliveryState ?? latestDeliveryState(messageId, fallbackState),
+      ...(cancellationState ? { cancellationState } : {}),
+      sentAt,
+      ...(delivered && brokerDeliveryState !== "queued" ? { deliveredAt: Date.now() } : {}),
+      ...(receipt ? { receiptAt: receipt.timestamp } : {}),
+    };
+  }
+  function formatOutboundDelivery(details: ReturnType<typeof outboundDeliveryDetails>): string {
+    const delivered = details.deliveredAt !== undefined ? `; delivered=${formatMessageTimestamp(details.deliveredAt)}` : "";
+    const receipt = details.receiptAt !== undefined ? `; receipt=${formatMessageTimestamp(details.receiptAt)}` : "";
+    return `messageId=${details.messageId}; state=${details.deliveryState}; sent=${formatMessageTimestamp(details.sentAt)}${delivered}${receipt}`;
   }
   let replyWaiter: {
     from: string;
@@ -887,14 +955,19 @@ export default function piIntercomExtension(pi: ExtensionAPI) {
     const senderDisplay = entry.from.name || entry.from.id.slice(0, 8);
     const replyInstruction = replyCommand ? `\n\nTo reply, use the intercom tool: ${replyCommand}` : "";
     const deliveryMetadata = formatInboundDeliveryMetadata(injectedMessage);
+    const envelope = `**From ${senderDisplay}** (${entry.from.cwd})${replyInstruction}\n\n_${deliveryMetadata}_\n\n`;
     pi.sendMessage(
       {
         customType: "intercom_message",
-        content: `**From ${senderDisplay}** (${entry.from.cwd})${replyInstruction}\n\n_${deliveryMetadata}_\n\n${entry.bodyText}`,
+        content: renderIntercomModelVisibleMessage(
+          envelope,
+          entry.message.content.text,
+          entry.message.content.attachments,
+        ),
         display: true,
         details: deliveredEntry,
       },
-      delivery === "trigger" && shouldTriggerInboundMessage(entry, forceTrigger)
+      delivery === "trigger" && !managedStartupPending && shouldTriggerInboundMessage(entry, forceTrigger)
         ? { triggerTurn: true }
         : { deliverAs: "steer" }
     );
@@ -927,8 +1000,11 @@ export default function piIntercomExtension(pi: ExtensionAPI) {
       ? formatAttachments(receivedMessage.content.attachments)
       : "";
     const bodyText = `${receivedMessage.content.text}${attachmentText}`;
+    // Always carry the inbound ask's ID in the model-visible hint. A sender can
+    // have several asks pending concurrently; relying on the active/unique
+    // context would make an otherwise valid reply target nondeterministic.
     const replyCommand = config.replyHint && receivedMessage.expectsReply
-      ? `intercom({ action: "reply", message: "..." })`
+      ? `intercom({ action: "reply", replyTo: ${JSON.stringify(receivedMessage.id)}, message: "..." })`
       : undefined;
     replyTracker.recordIncomingMessage(from, receivedMessage, receiverReceivedAt);
     emitMessageReceipt(receivedMessage.id, "acknowledged", "accepted by receiver");
@@ -1016,11 +1092,14 @@ export default function piIntercomExtension(pi: ExtensionAPI) {
           });
           break;
         case "message_receipt":
+          pruneLatestOutboundReceipts();
+          latestOutboundReceipts.delete(message.receipt.messageId);
           latestOutboundReceipts.set(message.receipt.messageId, {
             status: message.receipt.status,
             timestamp: message.receipt.timestamp,
             ...(message.receipt.detail ? { detail: message.receipt.detail } : {}),
           });
+          pruneLatestOutboundReceipts();
           break;
         case "message_control":
           handleMessageControl(message.control);
@@ -1207,14 +1286,22 @@ export default function piIntercomExtension(pi: ExtensionAPI) {
 
     const beforeSessionIds = new Set(sessions.map((session) => session.id));
     const projectPane = await openProjectPane({ cwd: targetCwd, focus: options.focus, signal: options.signal });
-    const session = await waitForProjectSession(activeClient, {
-      projectRoot: projectPane.projectRoot,
-      currentSessionId,
-      beforeSessionIds,
-      ...(options.to ? { to: options.to } : {}),
-      signal: options.signal,
-    });
-    return { id: session.id, label: session.name || session.id, projectPane };
+    try {
+      const session = await waitForProjectSession(activeClient, {
+        projectRoot: projectPane.projectRoot,
+        currentSessionId,
+        beforeSessionIds,
+        ...(options.to ? { to: options.to } : {}),
+        signal: options.signal,
+      });
+      return { id: session.id, label: session.name || session.id, projectPane };
+    } catch (error) {
+      // Readiness failure/abort must not strand a visible Herdr pane. Cleanup
+      // is idempotent and intentionally best-effort so the original timeout
+      // or cancellation remains the surfaced error.
+      await closeProjectPane(projectPane).catch(() => undefined);
+      throw error;
+    }
   }
   function deliverLocalSubagentRelayMessage(sender: "subagent-control" | "subagent-result", status: string, messageText: string): void {
     const liveContext = getLiveContext();
@@ -1263,6 +1350,7 @@ export default function piIntercomExtension(pi: ExtensionAPI) {
       void previousClient.disconnect().catch(() => undefined);
     }
     runtimeContext = ctx;
+    managedStartupPending = isManagedWorkerStartup(ctx.cwd);
     currentSessionId = ctx.sessionManager.getSessionId();
     currentIntercomSessionId = resolveConfiguredIntercomSessionId(currentSessionId, config);
     publishIntercomSessionId(currentIntercomSessionId);
@@ -1426,6 +1514,7 @@ export default function piIntercomExtension(pi: ExtensionAPI) {
     if (!getLiveContext()) {
       return;
     }
+    managedStartupPending = false;
     agentRunning = true;
     activeTools.clear();
     syncPresenceStatus();
@@ -1706,9 +1795,6 @@ export default function piIntercomExtension(pi: ExtensionAPI) {
           });
           const replyMessage = await replyPromise;
           const replyText = replyMessage.content.text;
-          const replyAttachments = replyMessage.content.attachments?.length
-            ? formatAttachments(replyMessage.content.attachments)
-            : "";
           const structuredReply = reason === "interview_request" ? parseStructuredSupervisorReply(replyText, supervisorInterview!) : undefined;
           pi.appendEntry("intercom_received", {
             from: metadata.orchestratorTarget,
@@ -1717,12 +1803,17 @@ export default function piIntercomExtension(pi: ExtensionAPI) {
             timestamp: replyMessage.timestamp,
             subagent: { runId: metadata.runId, agent: metadata.agent, index: metadata.index },
           });
+          const boundedReply = renderIntercomModelVisibleMessage(
+            "**Reply from supervisor:**\n\n",
+            replyText,
+            replyMessage.content.attachments,
+          );
           return {
-            content: [{ type: "text", text: `**Reply from supervisor:**\n${replyText}${replyAttachments}` }],
+            content: [{ type: "text", text: boundedReply }],
             details: structuredReply
               ? structuredReply.value !== undefined
-                ? { structuredReply: structuredReply.value }
-                : { structuredReplyParseError: structuredReply.error }
+                ? { structuredReply: compactIntercomStructuredReply(structuredReply.value) }
+                : { structuredReplyParseError: truncateIntercomUtf8(structuredReply.error ?? "Unable to parse structured reply", 1024) }
               : {},
           };
         } catch (error) {
@@ -1808,14 +1899,15 @@ Usage:
         description: "Target session: name, full session ID, or the short id shown in parentheses by 'list' (a leading ID prefix resolves). For send/ask with cwd, omit to target the sole live session in that cwd or the newly opened project-pane session. For 'reply', disambiguates the pending ask.",
       })),
       message: Type.Optional(Type.String({
-        description: "Message to send (for 'send', 'ask', or 'reply' action)",
+        description: "Message to send (for 'send', 'ask', or 'reply' action). Maximum 32 KiB encoded as UTF-8.",
+        maxLength: INTERCOM_MAX_TEXT_BYTES,
       })),
       attachments: Type.Optional(Type.Array(Type.Object({
         type: StringEnum(["file", "snippet", "context"] as const),
-        name: Type.String(),
-        content: Type.String(),
-        language: Type.Optional(Type.String()),
-      }))),
+        name: Type.String({ maxLength: INTERCOM_MAX_ATTACHMENT_NAME_BYTES }),
+        content: Type.String({ description: "Attachment content; all attachment contents combined may not exceed 64 KiB encoded as UTF-8." }),
+        language: Type.Optional(Type.String({ maxLength: INTERCOM_MAX_ATTACHMENT_LANGUAGE_BYTES })),
+      }), { maxItems: INTERCOM_MAX_ATTACHMENTS })),
       replyTo: Type.Optional(Type.String({
         description: "Message ID to reply to (for threading or responding to an 'ask')",
       })),
@@ -1854,6 +1946,14 @@ Usage:
 
       const { action, to, message, attachments, replyTo, messageId, supersedes, retryOf, cwd, openProjectPaneIfMissing, focus } = params;
 
+      const inputError = validateIntercomActionInput(action, message, attachments);
+      if (inputError) {
+        return {
+          content: [{ type: "text", text: `Invalid Intercom input for '${action}': ${inputError}` }],
+          details: { error: true },
+        };
+      }
+
       switch (action) {
         case "list": {
           try {
@@ -1871,12 +1971,19 @@ Usage:
 
             const prefixes = sessionIdPrefixes(sessions);
             const currentSection = `**Current session:**\n${formatSessionListRow(currentSession, currentSession.cwd, true, prefixes.get(currentSession.id)!)}`;
+            const otherRows = otherSessions.slice(0, INTERCOM_SUMMARY_MAX_LIST_ROWS)
+              .map((session) => formatSessionListRow(session, currentSession.cwd, false, prefixes.get(session.id)!));
+            const omitted = Math.max(0, otherSessions.length - otherRows.length);
             const otherSection = otherSessions.length === 0
-              ? "**Other sessions:**\nNo other sessions connected."
-              : `**Other sessions:**\n${otherSessions.map((session) => formatSessionListRow(session, currentSession.cwd, false, prefixes.get(session.id)!)).join("\n")}`;
+              ? ["**Other sessions:**", "No other sessions connected."]
+              : ["**Other sessions:**", ...otherRows,
+                ...(omitted > 0 ? [`… ${omitted} sessions omitted; use list-cwd with a narrower cwd.`] : [])];
 
             return {
-              content: [{ type: "text", text: `${currentSection}\n\n${otherSection}` }],
+              content: [{ type: "text", text: renderIntercomSummary([currentSection, "", ...otherSection], {
+                maxLines: INTERCOM_SUMMARY_MAX_LINES,
+                omittedMarker: (count) => `… ${count} session rows omitted; use a narrower query.`,
+              }) }],
               details: {},
             };
           } catch (error) {
@@ -1919,18 +2026,25 @@ Usage:
                 s => s.id !== mySessionId && sameCwd(s.cwd, currentSession.cwd),
               ).length;
               if (here > 0) {
-                emptyNote += ` Your session's cwd is ${currentSession.cwd} (${here} peer${here === 1 ? "" : "s"} there) — call list-cwd without a cwd argument to list them.`;
+                emptyNote += ` Your session's cwd is ${truncateIntercomUtf8(currentSession.cwd, 256)} (${here} peer${here === 1 ? "" : "s"} there) — call list-cwd without a cwd argument to list them.`;
               }
             }
 
             const prefixes = sessionIdPrefixes(sessions);
             const currentSection = `**Current session:**\n${formatSessionListRow(currentSession, currentSession.cwd, true, prefixes.get(currentSession.id)!)}`;
+            const otherRows = otherSessions.slice(0, INTERCOM_SUMMARY_MAX_LIST_ROWS)
+              .map((session) => formatSessionListRow(session, currentSession.cwd, false, prefixes.get(session.id)!));
+            const omitted = Math.max(0, otherSessions.length - otherRows.length);
             const otherSection = otherSessions.length === 0
-              ? `**Other sessions (cwd: ${filterCwd}):**\n${emptyNote}`
-              : `**Other sessions (cwd: ${filterCwd}):**\n${otherSessions.map((session) => formatSessionListRow(session, currentSession.cwd, false, prefixes.get(session.id)!)).join("\n")}`;
+              ? [`**Other sessions (cwd: ${truncateIntercomUtf8(filterCwd, 256)}):**`, emptyNote]
+              : [`**Other sessions (cwd: ${truncateIntercomUtf8(filterCwd, 256)}):**`, ...otherRows,
+                ...(omitted > 0 ? [`… ${omitted} sessions omitted; use list-cwd with a narrower cwd.`] : [])];
 
             return {
-              content: [{ type: "text", text: `${currentSection}\n\n${otherSection}` }],
+              content: [{ type: "text", text: renderIntercomSummary([currentSection, "", ...otherSection], {
+                maxLines: INTERCOM_SUMMARY_MAX_LINES,
+                omittedMarker: (count) => `… ${count} session rows omitted; use a narrower query.`,
+              }) }],
               details: {},
             };
           } catch (error) {
@@ -1950,16 +2064,25 @@ Usage:
           }
           try {
             const result = await connectedClient.cancelMessage(messageId);
+            const cancellationState = result.cancellationState ?? (result.delivered ? "requested" : "unknown");
+            const cancellationLabel = cancellationState === "removed"
+              ? "Cancellation removed the queued message"
+              : cancellationState === "requested"
+                ? "Cancellation requested (the message may already be injected or processed)"
+                : cancellationState === "not_cancellable"
+                  ? "Message is no longer cancellable"
+                  : cancellationState === "wrong_sender"
+                    ? "Message cannot be cancelled by this sender"
+                    : "Message is unknown or no longer cancellable";
             if (!result.delivered) {
-              const errorText = result.reason ?? "Message may not exist or may belong to another sender.";
               return {
-                content: [{ type: "text", text: `Cancellation for ${messageId} was not delivered: ${errorText}` }],
-                details: { messageId, delivered: false, reason: result.reason },
+                content: [{ type: "text", text: `${cancellationLabel} for ${messageId}: ${result.reason ?? "no further details"}` }],
+                details: { messageId, delivered: false, cancellationState, reason: result.reason },
               };
             }
             return {
-              content: [{ type: "text", text: `Cancellation requested for ${messageId}` }],
-              details: { messageId, delivered: true },
+              content: [{ type: "text", text: `${cancellationLabel} for ${messageId}` }],
+              details: { messageId, delivered: true, cancellationState },
             };
           } catch (error) {
             return {
@@ -2022,6 +2145,7 @@ Usage:
                 };
               }
             }
+            const sentAt = Date.now();
             const result = await connectedClient.send(sendTo, {
               text: message,
               attachments,
@@ -2029,11 +2153,12 @@ Usage:
               supersedes,
               retryOf,
             });
+            const deliveryDetails = outboundDeliveryDetails(result.id, sentAt, result.delivered, result.delivered ? "delivered" : "delivery_failed", result.deliveryState, result.cancellationState);
             if (!result.delivered) {
               const errorText = result.reason ?? "Session may not exist or has disconnected.";
               return {
-                content: [{ type: "text", text: `Message to "${targetDisplay}" was not delivered: ${errorText}` }],
-                details: { messageId: result.id, delivered: false, reason: result.reason },
+                content: [{ type: "text", text: `Message to "${targetDisplay}" was not delivered (${formatOutboundDelivery(deliveryDetails)}): ${errorText}` }],
+                details: { ...deliveryDetails, reason: result.reason },
               };
             }
             pi.appendEntry("intercom_sent", {
@@ -2048,13 +2173,12 @@ Usage:
             return {
               content: [{
                 type: "text",
-                text: target.projectPane
+                text: `${target.projectPane
                   ? `Opened Herdr project pane ${target.projectPane.paneId} for ${target.projectPane.projectRoot} and sent message to ${targetDisplay}`
-                  : inferredAsk ? `Reply sent to ${targetDisplay} (inferred from pending ask)` : `Message sent to ${targetDisplay}`,
+                  : inferredAsk ? `Reply sent to ${targetDisplay}` : `Message sent to ${targetDisplay}`} (${formatOutboundDelivery(deliveryDetails)})`,
               }],
               details: {
-                messageId: result.id,
-                delivered: true,
+                ...deliveryDetails,
                 ...(effectiveReplyTo ? { replyTo: effectiveReplyTo } : {}),
                 ...(target.projectPane ? { openedProjectPane: true, paneId: target.projectPane.paneId, projectRoot: target.projectPane.projectRoot } : {}),
               },
@@ -2091,6 +2215,7 @@ Usage:
           let replyPromise: Promise<Message> | null = null;
           let deliveryState = "created";
           let questionId: string | null = null;
+          let sentAt: number | undefined;
 
           try {
             if (openProjectPaneIfMissing && !cwd) {
@@ -2135,6 +2260,7 @@ Usage:
             questionId = randomUUID();
             replyPromise = waitForReply(sendTo, questionId, _signal, () => connectedClient.cancelAsk(questionId!), () => latestDeliveryState(questionId, deliveryState));
             replyPromise.catch(() => undefined);
+            sentAt = Date.now();
             const sendResult = await connectedClient.send(sendTo, {
               messageId: questionId,
               text: message,
@@ -2145,7 +2271,8 @@ Usage:
               retryOf,
             });
 
-            deliveryState = sendResult.delivered ? "socket_delivered" : "delivery_failed";
+            deliveryState = sendResult.delivered ? "delivered" : "delivery_failed";
+            const deliveryDetails = outboundDeliveryDetails(sendResult.id, sentAt, sendResult.delivered, deliveryState, sendResult.deliveryState, sendResult.cancellationState);
             if (!sendResult.delivered) {
               const errorText = sendResult.reason ?? "Session may not exist or has disconnected.";
               rejectReplyWaiter(new Error(`Message to "${targetDisplay}" was not delivered: ${errorText}`));
@@ -2157,8 +2284,8 @@ Usage:
                 }
               }
               return {
-                content: [{ type: "text", text: `Message to "${targetDisplay}" was not delivered: ${errorText}` }],
-                details: { error: true },
+                content: [{ type: "text", text: `Message to "${targetDisplay}" was not delivered (${formatOutboundDelivery(deliveryDetails)}): ${errorText}` }],
+                details: { error: true, ...deliveryDetails, reason: sendResult.reason },
               };
             }
             pi.appendEntry("intercom_sent", {
@@ -2169,18 +2296,26 @@ Usage:
             });
             const replyMessage = await replyPromise;
             const replyText = replyMessage.content.text;
-            const replyAttachments = replyMessage.content.attachments?.length
-              ? formatAttachments(replyMessage.content.attachments)
-              : "";
             pi.appendEntry("intercom_received", {
               from: targetDisplay,
               message: { text: replyText, attachments: replyMessage.content.attachments },
               messageId: replyMessage.id,
               timestamp: replyMessage.timestamp,
             });
+            const deliveryNote = `\n\n[Intercom delivery: ${formatOutboundDelivery(deliveryDetails)}]`;
+            const boundedReply = renderIntercomModelVisibleMessage(
+              `**Reply from ${truncateIntercomUtf8(targetDisplay, 256)}:**\n\n`,
+              replyText,
+              replyMessage.content.attachments,
+              Math.max(1, INTERCOM_MODEL_VISIBLE_CONTEXT_MAX_BYTES - Buffer.byteLength(deliveryNote, "utf8")),
+            );
             return {
-              content: [{ type: "text", text: `**Reply from ${targetDisplay}:**\n${replyText}${replyAttachments}` }],
-              details: target.projectPane ? { openedProjectPane: true, paneId: target.projectPane.paneId, projectRoot: target.projectPane.projectRoot } : {},
+              content: [{ type: "text", text: `${boundedReply}${deliveryNote}` }],
+              details: {
+                ...deliveryDetails,
+                ...(target.projectPane ? { openedProjectPane: true, paneId: target.projectPane.paneId, projectRoot: target.projectPane.projectRoot } : {}),
+                replyMessageId: truncateIntercomUtf8(replyMessage.id, 128),
+              },
             };
           } catch (error) {
             rejectReplyWaiter(toError(error));
@@ -2193,7 +2328,12 @@ Usage:
             }
             return {
               content: [{ type: "text", text: `Failed: ${getErrorMessage(error)}` }],
-              details: { error: true, ...(questionId ? { messageId: questionId, deliveryState: latestDeliveryState(questionId, deliveryState) } : {}) },
+              details: {
+                error: true,
+                ...(questionId ? {
+                  ...outboundDeliveryDetails(questionId, sentAt ?? Date.now(), false, latestDeliveryState(questionId, deliveryState)),
+                } : {}),
+              },
             };
           }
         }
@@ -2214,19 +2354,21 @@ Usage:
                 details: { error: true },
               };
             }
+            const sentAt = Date.now();
             const result = await connectedClient.send(target.from.id, {
               text: message,
               attachments,
               replyTo: target.message.id,
             });
+            const deliveryDetails = outboundDeliveryDetails(result.id, sentAt, result.delivered, result.delivered ? "delivered" : "delivery_failed", result.deliveryState, result.cancellationState);
             if (!result.delivered) {
               const errorText = result.reason ?? "Session may not exist or has disconnected.";
               if (result.reason === "Session not found") {
                 dismissIncomingAsk(target.message.id);
               }
               return {
-                content: [{ type: "text", text: `Reply to "${target.from.name || target.from.id}" was not delivered: ${errorText}` }],
-                details: { messageId: result.id, delivered: false, reason: result.reason },
+                content: [{ type: "text", text: `Reply to "${target.from.name || target.from.id}" was not delivered (${formatOutboundDelivery(deliveryDetails)}): ${errorText}` }],
+                details: { ...deliveryDetails, reason: result.reason },
               };
             }
             dismissIncomingAsk(target.message.id);
@@ -2237,8 +2379,8 @@ Usage:
               timestamp: Date.now(),
             });
             return {
-              content: [{ type: "text", text: `Reply sent to ${target.from.name || target.from.id}` }],
-              details: { messageId: result.id, delivered: true, replyTo: target.message.id },
+              content: [{ type: "text", text: `Reply sent to ${target.from.name || target.from.id} (${formatOutboundDelivery(deliveryDetails)})` }],
+              details: { ...deliveryDetails, replyTo: target.message.id },
             };
           } catch (error) {
             return {
@@ -2258,13 +2400,21 @@ Usage:
           }
 
           const now = Date.now();
-          const lines = pendingAsks.map(({ from, message, receivedAt }) => {
-            const preview = message.content.text.replace(/\s+/g, " ").slice(0, 80);
+          const visibleAsks = pendingAsks.slice(0, INTERCOM_SUMMARY_MAX_PENDING_ROWS);
+          const lines = visibleAsks.map(({ from, message, receivedAt }) => {
+            const preview = previewText(message.content.text, 80) ?? "(no text)";
+            const sender = truncateIntercomUtf8(from.name || from.id, 128);
+            const messageId = truncateIntercomUtf8(message.id, 128);
             const elapsedSeconds = Math.max(0, Math.floor((now - receivedAt) / 1000));
-            return `- ${from.name || from.id} · ${message.id} · ${elapsedSeconds}s ago · ${preview}`;
+            return `- ${sender} · ${messageId} · ${elapsedSeconds}s ago · ${preview}`;
           });
+          const omitted = Math.max(0, pendingAsks.length - visibleAsks.length);
           return {
-            content: [{ type: "text", text: `**Pending asks:**\n${lines.join("\n")}` }],
+            content: [{ type: "text", text: renderIntercomSummary(["**Pending asks:**", ...lines,
+              ...(omitted > 0 ? [`… ${omitted} pending asks omitted; use replyTo or to to target one.`] : [])], {
+              maxLines: INTERCOM_SUMMARY_MAX_PENDING_ROWS + 2,
+              omittedMarker: (count) => `… ${count} pending rows omitted; use replyTo or to to target one.`,
+            }) }],
             details: {},
           };
         }
@@ -2317,12 +2467,14 @@ Usage:
       if (isPartial) {
         return new Text(theme.fg("warning", "Intercom working..."), 0, 0);
       }
-      const details = result.details as { delivered?: boolean; error?: boolean; messageId?: string; reason?: string } | undefined;
+      const details = result.details as { delivered?: boolean; error?: boolean; messageId?: string; reason?: string; deliveryState?: string } | undefined;
       const failed = Boolean(context.isError || details?.error === true || details?.delivered === false);
       let text = failed ? theme.fg("error", "✗ ") : theme.fg("success", "✓ ");
       text += theme.fg(failed ? "error" : "text", firstTextContent(result));
-      if (details?.messageId && !context.expanded) {
-        text += theme.fg("dim", ` (${details.messageId.slice(0, 8)})`);
+      // Keep the complete ID visible in compact sender output so it can be
+      // copied directly into intercom({ action: "cancel", messageId }).
+      if (details?.messageId && !context.expanded && !firstTextContent(result).includes(details.messageId)) {
+        text += theme.fg("dim", ` (${details.messageId})`);
       }
       if (details?.reason && context.expanded) {
         text += "\n" + theme.fg("dim", `Reason: ${details.reason}`);

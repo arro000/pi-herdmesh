@@ -3,6 +3,17 @@ export type { AgentOperation, CompletionReport } from "./lifecycle.js";
 
 export type AgentState = "starting" | "idle" | "working" | "blocked" | "closing" | "done" | "failed" | "interrupted" | "unknown";
 
+/** Identity captured from the Intercom readiness roster, not just a display name. */
+export interface PeerIdentity {
+  id?: string;
+  name?: string;
+  cwd?: string;
+  startedAt?: number;
+  connectedAt?: number;
+  pid?: number;
+  status?: string;
+}
+
 export interface ManagedAgent {
   id: string;
   name: string;
@@ -28,6 +39,7 @@ export interface ManagedAgent {
   ownerFile?: string;
   peerGroup?: string;
   peerNames?: string[];
+  peerRoster?: PeerIdentity[];
   allowNestedHerd?: boolean;
   notify?: "always" | "if-not-waited" | "blockers-only" | "never";
   /** Latest operation is retained for correlation and reload recovery. Legacy entries may omit it. */
@@ -35,4 +47,8 @@ export interface ManagedAgent {
   /** Structured report submitted by herd_report; terminal scraping remains the fallback. */
   submittedReport?: { operationId: string; report: CompletionReport };
   completionReport?: CompletionReport;
+  /** CAS reservation held while an interrupt/close request is in flight. */
+  interruptReservation?: string;
+  /** CAS reservation held while a non-blocking prompt is being delivered. */
+  sendReservation?: string;
 }
