@@ -4,6 +4,8 @@ import path from "node:path";
 const MAX_PROFILE_BYTES = 16 * 1024;
 const PROFILE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+const NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
+const PROFILE_READ_CHUNK_BYTES = 4096;
 
 export interface AgentProfile {
   name: string;
@@ -87,21 +89,47 @@ export function loadProfile(cwd: string, name?: string): AgentProfile | undefine
   }
   const stat = fs.statSync(file);
   if (stat.size > MAX_PROFILE_BYTES) throw new Error(`Agent profile '${name}' exceeds 16 KB`);
-  const raw = fs.readFileSync(file, "utf8");
-  if (raw.includes("\0")) throw new Error(`Agent profile '${name}' contains invalid null bytes`);
-  const match = raw.match(/^---\s*\r?\n([\s\S]*?)\r?\n---\s*(?:\r?\n|$)/);
-  const frontmatter = match?.[1] ?? "";
-  const body = match ? raw.slice(match[0].length).trim() : raw.trim();
-  const model = frontmatterValue(frontmatter, "model");
-  const thinking = frontmatterValue(frontmatter, "thinking");
-  if (model && model.length > 256) throw new Error(`Model name in profile '${name}' exceeds 256 characters`);
-  if (thinking && !THINKING_LEVELS.has(thinking)) {
-    throw new Error(`Invalid thinking level '${thinking}' in profile '${name}'`);
+  // The size check above can race with a profile replacement or growth. Read
+  // through a descriptor in bounded chunks so an accepted profile cannot cause
+  // an unbounded allocation before frontmatter validation.
+  let descriptor: number | undefined;
+  try {
+    descriptor = fs.openSync(file, fs.constants.O_RDONLY | NOFOLLOW);
+    const opened = fs.fstatSync(descriptor);
+    if (!opened.isFile() || opened.size > MAX_PROFILE_BYTES) {
+      throw new Error(`Agent profile '${name}' exceeds 16 KB`);
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    while (true) {
+      const requested = Math.min(PROFILE_READ_CHUNK_BYTES, MAX_PROFILE_BYTES + 1 - total);
+      const chunk = Buffer.allocUnsafe(requested);
+      const count = fs.readSync(descriptor, chunk, 0, requested, null);
+      if (count === 0) break;
+      total += count;
+      if (total > MAX_PROFILE_BYTES) throw new Error(`Agent profile '${name}' exceeds 16 KB`);
+      chunks.push(chunk.subarray(0, count));
+    }
+    const raw = Buffer.concat(chunks, total).toString("utf8");
+    if (raw.includes("\0")) throw new Error(`Agent profile '${name}' contains invalid null bytes`);
+    const match = raw.match(/^---\s*\r?\n([\s\S]*?)\r?\n---\s*(?:\r?\n|$)/);
+    const frontmatter = match?.[1] ?? "";
+    const body = match ? raw.slice(match[0].length).trim() : raw.trim();
+    const model = frontmatterValue(frontmatter, "model");
+    const thinking = frontmatterValue(frontmatter, "thinking");
+    if (model && model.length > 256) throw new Error(`Model name in profile '${name}' exceeds 256 characters`);
+    if (thinking && !THINKING_LEVELS.has(thinking)) {
+      throw new Error(`Invalid thinking level '${thinking}' in profile '${name}'`);
+    }
+    return {
+      name,
+      file,
+      prompt: body ? `[ROLE: ${name}]\n${body}\n\n` : "",
+      args: [...(model ? ["--model", model] : []), ...(thinking ? ["--thinking", thinking] : [])],
+    };
+  } finally {
+    if (descriptor !== undefined) {
+      try { fs.closeSync(descriptor); } catch { /* best effort */ }
+    }
   }
-  return {
-    name,
-    file,
-    prompt: body ? `[ROLE: ${name}]\n${body}\n\n` : "",
-    args: [...(model ? ["--model", model] : []), ...(thinking ? ["--thinking", thinking] : [])],
-  };
 }
