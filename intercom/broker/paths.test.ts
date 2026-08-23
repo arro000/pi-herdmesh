@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { removeRuntimeFile } from "./safe-files.ts";
+import { MAX_RUNTIME_FILE_BYTES, readRuntimeFile, removeRuntimeFile } from "./safe-files.ts";
 import {
   ensureIntercomRuntimeDir,
   getAgentDirPath,
@@ -138,6 +138,19 @@ test("ensureIntercomRuntimeDir rejects symlinked agent and intercom parents", { 
   } finally {
     rmSync(root, { recursive: true, force: true });
     rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test("runtime reads reject oversized artifacts before unbounded allocation", () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-intercom-paths-"));
+  const runtime = join(root, "runtime");
+  const filePath = join(runtime, "state.json");
+  try {
+    mkdirSync(runtime);
+    writeFileSync(filePath, "x".repeat(MAX_RUNTIME_FILE_BYTES + 1));
+    assert.throws(() => readRuntimeFile(filePath), /oversized runtime file/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });
 
