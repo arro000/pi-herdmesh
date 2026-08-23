@@ -21,8 +21,7 @@ import {
   type IntercomExtensionState,
 } from "./extension-api.ts";
 import { ReplyTracker } from "./reply-tracker.ts";
-import { existsSync, readFileSync } from "node:fs";
-import { resolve as resolvePath } from "node:path";
+import { isManagedWorkerStartup } from "./worker-startup.ts";
 import { sameCwd } from "./cwd.ts";
 import {
   INTERCOM_MAX_ATTACHMENTS,
@@ -484,20 +483,6 @@ function resolveConfiguredIntercomSessionId(piSessionId: string, config: Interco
 function formatIntercomContactSnippet(sessionId: string): string {
   return `Use pi-intercom: intercom({ action: "send", to: "${sessionId}", message: "..." })`;
 }
-function isManagedWorkerStartup(cwd: string): boolean {
-  const paneId = process.env.HERDR_PANE_ID?.trim();
-  if (!paneId) return false;
-  const safePaneId = paneId.replace(/[^A-Za-z0-9_.-]/g, "_");
-  const ownerPath = resolvePath(cwd, ".pi", "runtime", `herdmesh-owner-${safePaneId}.json`);
-  if (!existsSync(ownerPath)) return false;
-  try {
-    const marker = JSON.parse(readFileSync(ownerPath, "utf8")) as { managedWorker?: unknown };
-    return marker.managedWorker === true;
-  } catch {
-    return false;
-  }
-}
-
 function getNamePollMs(): number {
   const configured = process.env[NAME_POLL_MS_ENV];
   if (configured !== undefined) {
