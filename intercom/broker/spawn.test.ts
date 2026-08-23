@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
@@ -17,6 +18,16 @@ import {
   isBrokerHealthOkMessage,
 } from "./spawn.ts";
 import { INTERCOM_BROKER_REVISION } from "./paths.ts";
+
+test("readBrokerProcessArgv rejects an oversized procfs command line", { skip: process.platform !== "linux" }, () => {
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 5000)", ...Array.from({ length: 16 }, () => "x".repeat(80 * 1024))], { stdio: "ignore" });
+  try {
+    assert.ok(child.pid);
+    assert.equal(readBrokerProcessArgv(child.pid), null);
+  } finally {
+    child.kill("SIGKILL");
+  }
+});
 
 test("getTsxCliPath resolves tsx cli via module resolution", () => {
   const cliPath = getTsxCliPath();

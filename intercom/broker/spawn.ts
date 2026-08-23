@@ -1,5 +1,5 @@
 import { spawn } from "child_process";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { closeSync, existsSync, openSync, readSync, realpathSync } from "node:fs";
 import { basename, dirname, join, resolve } from "path";
 import { fileURLToPath } from "url";
 import { createRequire } from "module";
@@ -26,6 +26,9 @@ const BROKER_ENTRYPOINT = join(dirname(fileURLToPath(import.meta.url)), "broker.
 const BROKER_PID = join(INTERCOM_DIR, "broker.pid");
 const BROKER_SPAWN_LOCK = join(INTERCOM_DIR, "broker.spawn.lock");
 const BROKER_STARTUP_STDERR_LIMIT = 4_000;
+/** Bound procfs argv reads before converting attacker-controlled process data. */
+const BROKER_ARGV_MAX_BYTES = 1024 * 1024;
+const BROKER_ARGV_READ_CHUNK_BYTES = 64 * 1024;
 
 type BrokerLaunchSpec =
   | {
@@ -434,15 +437,30 @@ export function readBrokerProcessArgv(pid: number): string[] | null {
     return null;
   }
   try {
-    const raw = readFileSync(`/proc/${pid}/cmdline`);
-    if (raw.length === 0) {
-      return null;
+    const descriptor = openSync(`/proc/${pid}/cmdline`, "r");
+    try {
+      const chunks: Buffer[] = [];
+      let total = 0;
+      while (true) {
+        const chunk = Buffer.allocUnsafe(Math.min(BROKER_ARGV_READ_CHUNK_BYTES, BROKER_ARGV_MAX_BYTES + 1 - total));
+        const count = readSync(descriptor, chunk, 0, chunk.length, null);
+        if (count === 0) break;
+        total += count;
+        if (total > BROKER_ARGV_MAX_BYTES) return null;
+        chunks.push(chunk.subarray(0, count));
+      }
+      const raw = Buffer.concat(chunks, total);
+      if (raw.length === 0) {
+        return null;
+      }
+      const argv = raw.toString("utf8").split("\0");
+      if (argv.at(-1) === "") {
+        argv.pop();
+      }
+      return argv.length > 0 && argv.every((argument) => argument.length > 0) ? argv : null;
+    } finally {
+      closeSync(descriptor);
     }
-    const argv = raw.toString("utf8").split("\0");
-    if (argv.at(-1) === "") {
-      argv.pop();
-    }
-    return argv.length > 0 && argv.every((argument) => argument.length > 0) ? argv : null;
   } catch {
     // A process that cannot be inspected is not safe to terminate.
     return null;
