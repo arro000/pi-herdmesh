@@ -53,6 +53,11 @@ There is no repository-wide coverage threshold or dedicated coverage script. Eve
 - `herdmesh/result-store.ts` and `herdmesh/registry.ts`: durable results/delivery and registry locking/recovery.
 - `herdmesh/extension.ts`: tool schemas, orchestration, context preflight, and presentation.
 - `herdmesh/herdr.ts`: Herdr process integration.
+- `intercom/core.ts`: typed facade over session-owned runtime state; extracted subsystems receive it explicitly.
+- `intercom/tools-intercom.ts`: `intercom`/`contact_supervisor` tool definitions, target resolution, delivery-detail projection.
+- `intercom/inbound.ts`: inbound message pipeline (dedupe, receipts, controls, trigger/steer decision).
+- `intercom/broker/mailbox.ts`: durable-identity mailbox for offline named sessions.
+- `intercom/broker/extension-bus.ts`: extension-bus routing, owner election, state-commit delegation.
 - `intercom/`: bundled direct-session messaging subsystem; it has no package manifest of its own and releases with pi-herdmesh.
 
 Fork context has a fixed preflight budget (49,152 serialized bytes and an approximately 12,000-token estimate). Rejections must retain measured values, failed checks, limits, and the recommendation to use a concise `context: "handoff"`; do not replace these with opaque errors.

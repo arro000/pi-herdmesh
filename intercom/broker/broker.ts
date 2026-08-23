@@ -18,9 +18,10 @@ import {
 } from "./paths.ts";
 import { getAskTimeoutMs } from "../config.ts";
 import { sameCwd } from "../cwd.ts";
+import { MailboxStore } from "./mailbox.ts";
+import { ExtensionBusRouter, MAX_EXTENSIONS_PER_SESSION } from "./extension-bus.ts";
 import { EXTENSION_BUS_FEATURE } from "../types.ts";
 import type { SessionInfo, Message, BrokerMessage, ExtensionCapability, MessageControl } from "../types.ts";
-import { ExtensionStateManager } from "./extension-state.ts";
 import { assertNoLiveBroker } from "./runtime-claim.ts";
 import { removeRuntimeFile, writeRuntimeFile } from "./safe-files.ts";
 
@@ -41,40 +42,19 @@ const RATE_LIMIT_REFILL_PER_SECOND = 120;
 const RECEIPT_RATE_LIMIT_CAPACITY = 512;
 const RECEIPT_RATE_LIMIT_REFILL_PER_SECOND = 256;
 const PRESENCE_HEARTBEAT_MS = 1000;
-const MAX_EXTENSIONS_PER_SESSION = 32;
-const MAX_EXTENSION_MESSAGE_BYTES = 16 * 1024;
-const MAX_EXTENSION_STATE_BYTES = 64 * 1024;
 const MESSAGE_RECEIPT_ROUTE_RETENTION_MS = 60 * 60 * 1000;
-const DISCONNECTED_SESSION_RETENTION_MS = 24 * 60 * 60 * 1000;
-const MAILBOX_MESSAGE_RETENTION_MS = 24 * 60 * 60 * 1000;
-const MAX_MAILBOX_MESSAGES = 256;
 // These maps are pruned by age whenever traffic arrives. Count caps are still
 // required because a busy broker can receive many messages inside the TTL.
-const MAX_DISCONNECTED_SESSIONS = 256;
 const MAX_ASK_EDGES = 4096;
 const MAX_MESSAGE_RECEIPT_ROUTES = 4096;
 
-function serializedPayloadSize(payload: unknown): number | null {
-  try {
-    const json = JSON.stringify(payload);
-    return json === undefined ? null : Buffer.byteLength(json, "utf8");
-  } catch {
-    return null;
-  }
-}
 
-interface ConnectedSession {
+export interface ConnectedSession {
   socket: net.Socket;
   info: SessionInfo;
   lastPresenceBroadcastAt: number;
   ownerOrder: number;
   extensions?: ExtensionCapability[];
-}
-
-interface NamespaceOwner {
-  sessionId: string;
-  socket: net.Socket;
-  epoch: string;
 }
 
 interface ConnectionState {
@@ -85,13 +65,13 @@ interface ConnectionState {
   lastReceiptRefillAt: number;
 }
 
-interface AskEdge {
+export interface AskEdge {
   from: string;
   to: string;
   createdAt: number;
 }
 
-interface MessageReceiptRoute {
+export interface MessageReceiptRoute {
   from: string;
   to: string;
   createdAt: number;
@@ -113,21 +93,25 @@ class IntercomBroker {
   private sessions = new Map<string, ConnectedSession>();
   private askEdges = new Map<string, AskEdge>();
   private messageReceiptRoutes = new Map<string, MessageReceiptRoute>();
-  private disconnectedSessions = new Map<string, DisconnectedSession>();
-  private mailboxMessages: MailboxMessage[] = [];
   private connections = new Set<net.Socket>();
   private unregisteredConnections = new Set<net.Socket>();
   private server: net.Server;
   private shutdownTimer: NodeJS.Timeout | null = null;
   private readonly askTimeoutMs = getAskTimeoutMs();
-  private namespaceOwners = new Map<string, NamespaceOwner>();
-  private nextOwnerOrder = 1;
-  private extensionStateManager: ExtensionStateManager;
+  private readonly mailbox: MailboxStore;
+  private readonly extensionBus: ExtensionBusRouter;
 
   constructor() {
     ensureIntercomRuntimeDir(INTERCOM_DIR);
     assertNoLiveBroker(PID_PATH);
-    this.extensionStateManager = new ExtensionStateManager(INTERCOM_DIR);
+
+    this.mailbox = new MailboxStore({
+      askEdges: this.askEdges,
+      messageReceiptRoutes: this.messageReceiptRoutes,
+      pruneMessageReceiptRoutes: (now: number) => this.pruneMessageReceiptRoutes(now),
+      countSharedMailboxIdentity: (info: SessionInfo) => this.findLiveSessionsSharingMailboxIdentity(info).length,
+    });
+    this.extensionBus = new ExtensionBusRouter(this.sessions, INTERCOM_DIR);
     if (typeof LISTEN_TARGET === "string" && process.platform !== "win32") {
       // Missing sockets are harmless; pre-existing symlinks/non-sockets are
       // rejected by the centralized remover and must fail startup closed.
@@ -236,13 +220,13 @@ class IntercomBroker {
       if (sessionId) {
         const existing = this.sessions.get(sessionId);
         if (existing?.socket === socket) {
-          this.rememberDisconnectedSession(existing.info);
+          this.mailbox.rememberDisconnected(existing.info);
           this.sessions.delete(sessionId);
           // Retain receipt routes for their bounded TTL so the original sender
           // receives an explicit not_cancellable result (rather than unknown)
           // when trying to cancel after the recipient disconnects.
           this.broadcast({ type: "session_left", sessionId }, sessionId);
-          this.recomputeNamespaceOwners();
+          this.extensionBus.recomputeOwners();
           this.scheduleShutdownCheck();
         }
       }
@@ -382,14 +366,14 @@ class IntercomBroker {
             throw new Error(`Invalid extensions field (maximum ${MAX_EXTENSIONS_PER_SESSION})`);
           }
           for (const extension of extensions) {
-            if (!this.validateExtensionCapability(extension)) {
+            if (!this.extensionBus.validateCapability(extension)) {
               throw new Error(`Invalid extension capability: ${JSON.stringify(extension)}`);
             }
           }
         }
 
-        this.pruneDisconnectedSessions();
-        this.pruneMailboxMessages();
+        this.mailbox.pruneDisconnectedSessions();
+        this.mailbox.pruneMessages();
         const previous = this.sessions.get(id);
         if (!previous && this.sessions.size >= MAX_SESSIONS) {
           writeMessage(socket, { type: "error", error: "Too many registered intercom sessions" });
@@ -422,11 +406,11 @@ class IntercomBroker {
           socket,
           info,
           lastPresenceBroadcastAt: Date.now(),
-          ownerOrder: previous?.ownerOrder ?? this.nextOwnerOrder++,
+          ownerOrder: previous?.ownerOrder ?? this.extensionBus.assignOwnerOrder(),
           extensions,
         };
         this.sessions.set(id, connectedSession);
-        this.disconnectedSessions.delete(id);
+        this.mailbox.forgetDisconnected(id);
         
         if (this.shutdownTimer) {
           clearTimeout(this.shutdownTimer);
@@ -443,18 +427,18 @@ class IntercomBroker {
         });
         this.broadcast({ type: "session_joined", session: info }, id);
 
-        this.recomputeNamespaceOwners();
-        this.flushMailboxForSession(connectedSession);
+        this.extensionBus.recomputeOwners();
+        this.mailbox.flush(connectedSession);
 
         if (extensions) {
           for (const ext of extensions) {
-            const owner = this.namespaceOwners.get(ext.namespace);
+            const owner = this.extensionBus.getOwner(ext.namespace);
             writeMessage(socket, {
               type: "extension_owner",
               namespace: ext.namespace,
               ...(owner ? { ownerId: owner.sessionId, ownerEpoch: owner.epoch } : {}),
             });
-            const state = this.extensionStateManager.loadState(ext.namespace);
+            const state = this.extensionBus.loadState(ext.namespace);
             if (state) {
               writeMessage(socket, {
                 type: "extension_state",
@@ -474,12 +458,12 @@ class IntercomBroker {
         }
         const existing = this.sessions.get(currentId);
         if (existing?.socket === socket) {
-          this.rememberDisconnectedSession(existing.info);
+          this.mailbox.rememberDisconnected(existing.info);
           this.sessions.delete(currentId);
           // Keep routes until their TTL; cancellation can then distinguish a
           // delivered message with an absent recipient from an unknown ID.
           this.broadcast({ type: "session_left", sessionId: currentId }, currentId);
-          this.recomputeNamespaceOwners();
+          this.extensionBus.recomputeOwners();
           this.scheduleShutdownCheck();
         }
         setId(null);
@@ -499,20 +483,20 @@ class IntercomBroker {
           throw new Error(`Invalid extensions field (maximum ${MAX_EXTENSIONS_PER_SESSION})`);
         }
         for (const extension of extensions) {
-          if (!this.validateExtensionCapability(extension)) {
+          if (!this.extensionBus.validateCapability(extension)) {
             throw new Error(`Invalid extension capability: ${JSON.stringify(extension)}`);
           }
         }
         session.extensions = extensions;
-        this.recomputeNamespaceOwners();
+        this.extensionBus.recomputeOwners();
         for (const extension of extensions) {
-          const owner = this.namespaceOwners.get(extension.namespace);
+          const owner = this.extensionBus.getOwner(extension.namespace);
           writeMessage(socket, {
             type: "extension_owner",
             namespace: extension.namespace,
             ...(owner ? { ownerId: owner.sessionId, ownerEpoch: owner.epoch } : {}),
           });
-          const state = this.extensionStateManager.loadState(extension.namespace);
+          const state = this.extensionBus.loadState(extension.namespace);
           if (state) {
             writeMessage(socket, {
               type: "extension_state",
@@ -653,7 +637,7 @@ class IntercomBroker {
           break;
         }
 
-        const disconnectedTargets = this.findDisconnectedSessions(clientMessage.to);
+        const disconnectedTargets = this.mailbox.findDisconnected(clientMessage.to);
         if (disconnectedTargets.length === 1) {
           if (message.replyTo && !replyEdge) {
             writeMessage(socket, {
@@ -712,7 +696,7 @@ class IntercomBroker {
             this.messageReceiptRoutes.set(message.id, { from: currentId, to: liveMailboxTarget.info.id, createdAt: brokerReceivedAt });
             this.pruneMessageReceiptRoutes(brokerReceivedAt);
           } else {
-            this.queueMailboxMessage(fromSession.info, target, message, brokerReceivedAt);
+            this.mailbox.queue(fromSession.info, target, message, brokerReceivedAt);
           }
           if (message.replyTo) {
             this.askEdges.delete(message.replyTo);
@@ -771,11 +755,10 @@ class IntercomBroker {
           throw new Error("Invalid cancel_message message");
         }
         this.pruneMessageReceiptRoutes();
-        this.pruneMailboxMessages();
+        this.mailbox.pruneMessages();
         const sender = this.sessions.get(currentId);
-        const queuedAnyIndex = this.mailboxMessages.findIndex(entry => entry.message.id === clientMessage.messageId);
-        if (queuedAnyIndex >= 0) {
-          const queued = this.mailboxMessages[queuedAnyIndex]!;
+        const queued = this.mailbox.peekQueued(clientMessage.messageId);
+        if (queued) {
           if (queued.from.id !== currentId || sender?.socket !== socket) {
             writeMessage(socket, {
               type: "delivery_failed",
@@ -785,7 +768,7 @@ class IntercomBroker {
             });
             break;
           }
-          this.mailboxMessages.splice(queuedAnyIndex, 1);
+          this.mailbox.removeQueued(clientMessage.messageId);
           const edge = this.askEdges.get(clientMessage.messageId);
           if (edge?.from === currentId) this.askEdges.delete(clientMessage.messageId);
           writeMessage(socket, {
@@ -954,121 +937,17 @@ class IntercomBroker {
       }
 
       case "extension_publish": {
-        this.handleExtensionPublish(socket, currentId, clientMessage);
+        this.extensionBus.handlePublish(socket, currentId, clientMessage);
         break;
       }
 
       case "extension_state_commit": {
-        this.handleExtensionStateCommit(socket, currentId, clientMessage);
+        this.extensionBus.handleStateCommit(socket, currentId, clientMessage);
         break;
       }
 
       default:
         throw new Error(`Unknown client message type: ${clientMessage.type}`);
-    }
-  }
-
-  private rememberDisconnectedSession(info: SessionInfo, now = Date.now()): void {
-    this.disconnectedSessions.set(info.id, { info: { ...info }, disconnectedAt: now });
-    this.pruneDisconnectedSessions(now);
-    while (this.disconnectedSessions.size > MAX_DISCONNECTED_SESSIONS) {
-      const oldest = this.disconnectedSessions.entries().next().value as [string, DisconnectedSession] | undefined;
-      if (!oldest) break;
-      this.disconnectedSessions.delete(oldest[0]);
-    }
-  }
-
-  private pruneDisconnectedSessions(now = Date.now()): void {
-    for (const [sessionId, session] of this.disconnectedSessions) {
-      if (now - session.disconnectedAt > DISCONNECTED_SESSION_RETENTION_MS) {
-        this.disconnectedSessions.delete(sessionId);
-      }
-    }
-  }
-
-  private pruneMailboxMessages(now = Date.now()): void {
-    for (let index = this.mailboxMessages.length - 1; index >= 0; index -= 1) {
-      const entry = this.mailboxMessages[index]!;
-      if (now - entry.queuedAt > MAILBOX_MESSAGE_RETENTION_MS) {
-        if (entry.message.expectsReply) {
-          this.askEdges.delete(entry.message.id);
-        }
-        this.messageReceiptRoutes.delete(entry.message.id);
-        this.mailboxMessages.splice(index, 1);
-      }
-    }
-  }
-
-  private queueMailboxMessage(from: SessionInfo, target: SessionInfo, message: Message, brokerReceivedAt: number): void {
-    this.pruneMailboxMessages(brokerReceivedAt);
-    while (this.mailboxMessages.length >= MAX_MAILBOX_MESSAGES) {
-      const evicted = this.mailboxMessages.shift();
-      if (!evicted) break;
-      if (evicted.message.expectsReply) {
-        this.askEdges.delete(evicted.message.id);
-      }
-      this.messageReceiptRoutes.delete(evicted.message.id);
-    }
-    this.mailboxMessages.push({
-      from: { ...from },
-      target: { ...target },
-      message: { ...message, brokerReceivedAt },
-      queuedAt: brokerReceivedAt,
-    });
-  }
-
-  private flushMailboxForSession(session: ConnectedSession, now = Date.now()): void {
-    this.pruneMailboxMessages(now);
-    const sessionName = session.info.name?.toLowerCase();
-    const uniqueMailboxIdentity = this.findLiveSessionsSharingMailboxIdentity(session.info).length === 1;
-
-    for (let index = 0; index < this.mailboxMessages.length;) {
-      const entry = this.mailboxMessages[index]!;
-      const matchesId = entry.target.id === session.info.id;
-      // A sender can legitimately share the target's explicit name and cwd,
-      // or change its presence to the target's identity before reconnecting.
-      // Never let that sender reclaim its own queued outbound mail: stable
-      // sender ID is authoritative, while name/cwd is only fallback identity.
-      const matchesSenderIdentity = Boolean(
-        entry.from.id === session.info.id
-        || (
-          sessionName
-          && entry.from.name?.toLowerCase() === sessionName
-          && sameCwd(entry.from.cwd, session.info.cwd)
-        ),
-      );
-      const matchesUniqueName = Boolean(
-        uniqueMailboxIdentity
-        && !matchesSenderIdentity
-        && sessionName
-        && entry.target.name?.toLowerCase() === sessionName
-        && sameCwd(entry.target.cwd, session.info.cwd),
-      );
-      if (!matchesId && !matchesUniqueName) {
-        index += 1;
-        continue;
-      }
-
-      this.mailboxMessages.splice(index, 1);
-      const edge = this.askEdges.get(entry.message.id);
-      if (edge?.to === entry.target.id) {
-        edge.to = session.info.id;
-      }
-      const deliveredMessage: Message = {
-        ...entry.message,
-        brokerDeliveredAt: Date.now(),
-      };
-      writeMessage(session.socket, {
-        type: "message",
-        from: entry.from,
-        message: deliveredMessage,
-      });
-      this.messageReceiptRoutes.set(entry.message.id, {
-        from: entry.from.id,
-        to: session.info.id,
-        createdAt: entry.message.brokerReceivedAt ?? entry.queuedAt,
-      });
-      this.pruneMessageReceiptRoutes(now);
     }
   }
 
@@ -1131,24 +1010,6 @@ class IntercomBroker {
       .map(([, session]) => session);
   }
 
-  private findDisconnectedSessions(nameOrId: string): DisconnectedSession[] {
-    this.pruneDisconnectedSessions();
-    const byId = this.disconnectedSessions.get(nameOrId);
-    if (byId) {
-      return [byId];
-    }
-
-    const lowerName = nameOrId.toLowerCase();
-    const byName = Array.from(this.disconnectedSessions.values()).filter(session => session.info.name?.toLowerCase() === lowerName);
-    if (byName.length > 0) {
-      return byName;
-    }
-
-    return Array.from(this.disconnectedSessions.entries())
-      .filter(([id]) => id.startsWith(nameOrId))
-      .map(([, session]) => session);
-  }
-
   private findUniqueLiveSessionForDisconnectedSession(info: SessionInfo, senderId?: string): ConnectedSession | null {
     const matches = this.findLiveSessionsSharingMailboxIdentity(info)
       .filter((session) => session.info.id !== senderId);
@@ -1186,352 +1047,6 @@ class IntercomBroker {
     }
   }
 
-  private validateExtensionCapability(cap: unknown): cap is ExtensionCapability {
-    if (typeof cap !== "object" || cap === null) {
-      return false;
-    }
-    const c = cap as Record<string, unknown>;
-    if (typeof c.namespace !== "string" || typeof c.ownerEligible !== "boolean") {
-      return false;
-    }
-    return this.validateNamespace(c.namespace);
-  }
-
-  private validateNamespace(ns: string): boolean {
-    // ^[a-z0-9][a-z0-9._/-]{0,63}$
-    if (ns.length === 0 || ns.length > 64) {
-      return false;
-    }
-    if (!/^[a-z0-9]/.test(ns)) {
-      return false;
-    }
-    if (!/^[a-z0-9][a-z0-9._/-]*$/.test(ns)) {
-      return false;
-    }
-    return true;
-  }
-
-  private recomputeNamespaceOwners(): void {
-    const namespaces = new Set(this.namespaceOwners.keys());
-    for (const session of this.sessions.values()) {
-      for (const extension of session.extensions ?? []) {
-        namespaces.add(extension.namespace);
-      }
-    }
-
-    // For each namespace, elect owner by (startedAt, sessionId).
-    for (const namespace of namespaces) {
-      const candidates: Array<{ sessionId: string; session: ConnectedSession }> = [];
-      for (const [sessionId, session] of this.sessions) {
-        if (session.extensions) {
-          const hasNamespace = session.extensions.some(
-            (ext) => ext.namespace === namespace && ext.ownerEligible
-          );
-          if (hasNamespace) {
-            candidates.push({ sessionId, session });
-          }
-        }
-      }
-
-      if (candidates.length === 0) {
-        if (this.namespaceOwners.delete(namespace)) {
-          for (const session of this.sessions.values()) {
-            const isCapable = session.extensions?.some((extension) => extension.namespace === namespace);
-            if (isCapable) {
-              writeMessage(session.socket, { type: "extension_owner", namespace });
-            }
-          }
-        }
-        continue;
-      }
-
-      // Use broker-owned registration order so clients cannot seize authority
-      // by backdating their advertised session start time. Stable-ID socket
-      // replacements preserve the original order.
-      candidates.sort((a, b) => {
-        if (a.session.ownerOrder !== b.session.ownerOrder) {
-          return a.session.ownerOrder - b.session.ownerOrder;
-        }
-        return a.sessionId.localeCompare(b.sessionId);
-      });
-
-      const winner = candidates[0];
-      const existing = this.namespaceOwners.get(namespace);
-
-      const ownerChanged = !existing || existing.sessionId !== winner.sessionId;
-      const socketChanged = existing && existing.socket !== winner.session.socket;
-
-      if (ownerChanged || socketChanged) {
-        const epoch = randomUUID();
-        this.namespaceOwners.set(namespace, {
-          sessionId: winner.sessionId,
-          socket: winner.session.socket,
-          epoch,
-        });
-
-        for (const session of this.sessions.values()) {
-          if (session.extensions?.length) {
-            const isCapable = session.extensions.some((ext) => ext.namespace === namespace);
-            if (isCapable) {
-              writeMessage(session.socket, {
-                type: "extension_owner",
-                namespace,
-                ownerId: winner.sessionId,
-                ownerEpoch: epoch,
-              });
-            }
-          }
-        }
-      }
-    }
-  }
-
-  private handleExtensionPublish(
-    socket: net.Socket,
-    currentId: string | null,
-    msg: Record<string, unknown>
-  ): void {
-    if (!currentId) {
-      throw new Error("Received extension_publish before register");
-    }
-
-    const session = this.sessions.get(currentId);
-    if (!session || session.socket !== socket) {
-      writeMessage(socket, { type: "error", error: "Session not found" });
-      return;
-    }
-
-    if (!session.extensions?.length) {
-      writeMessage(socket, { type: "error", error: "Session has not advertised extension capability" });
-      return;
-    }
-
-    const namespace = msg.namespace;
-    const audience = msg.audience;
-    const ownerOnly = msg.ownerOnly === true;
-    const ownerEpoch = msg.ownerEpoch;
-    const payload = msg.payload;
-
-    if (typeof namespace !== "string" || !this.validateNamespace(namespace)) {
-      writeMessage(socket, { type: "error", error: "Invalid namespace" });
-      return;
-    }
-
-    if (audience !== "owner" && audience !== "capable") {
-      writeMessage(socket, { type: "error", error: "Invalid audience" });
-      return;
-    }
-
-    const payloadSize = serializedPayloadSize(payload);
-    if (payloadSize === null || payloadSize > MAX_EXTENSION_MESSAGE_BYTES) {
-      writeMessage(socket, { type: "error", error: "Invalid extension payload or payload exceeds 16 KiB limit" });
-      return;
-    }
-
-    // Verify sender has capability for this namespace
-    const hasCapability = session.extensions?.some((ext) => ext.namespace === namespace);
-    if (!hasCapability) {
-      writeMessage(socket, { type: "error", error: "Sender does not have capability for this namespace" });
-      return;
-    }
-
-    const owner = this.namespaceOwners.get(namespace);
-    if ((audience === "owner" || ownerOnly) && !owner) {
-      writeMessage(socket, { type: "error", error: "No owner for this namespace" });
-      return;
-    }
-
-    // For owner-only messages, validate exact socket and epoch
-    if (ownerOnly && owner) {
-      if (typeof ownerEpoch !== "string") {
-        writeMessage(socket, { type: "error", error: "ownerEpoch required for owner-only messages" });
-        return;
-      }
-      if (currentId !== owner.sessionId || socket !== owner.socket || ownerEpoch !== owner.epoch) {
-        writeMessage(socket, { type: "error", error: "Owner validation failed" });
-        return;
-      }
-    }
-
-    // Route message to appropriate audience
-    for (const [recipientId, recipientSession] of this.sessions) {
-      if (!recipientSession.extensions?.length) {
-        continue;
-      }
-
-      const isCapable = recipientSession.extensions.some((ext) => ext.namespace === namespace);
-      if (!isCapable) {
-        continue;
-      }
-
-      const shouldReceive =
-        audience === "capable" ||
-        (audience === "owner" && owner !== undefined &&
-          recipientId === owner.sessionId &&
-          recipientSession.socket === owner.socket);
-
-      if (shouldReceive) {
-        writeMessage(recipientSession.socket, {
-          type: "extension_message",
-          namespace,
-          fromSessionId: currentId,
-          ...(owner ? { ownerId: owner.sessionId, ownerEpoch: owner.epoch } : {}),
-          payload,
-        });
-      }
-    }
-  }
-
-  private handleExtensionStateCommit(
-    socket: net.Socket,
-    currentId: string | null,
-    msg: Record<string, unknown>
-  ): void {
-    if (!currentId) {
-      throw new Error("Received extension_state_commit before register");
-    }
-
-    const session = this.sessions.get(currentId);
-    if (!session || session.socket !== socket) {
-      writeMessage(socket, {
-        type: "extension_state_result",
-        namespace: String(msg.namespace || ""),
-        committed: false,
-        revision: 0,
-        reason: "Session not found",
-      });
-      return;
-    }
-
-    if (!session.extensions?.length) {
-      writeMessage(socket, {
-        type: "extension_state_result",
-        namespace: String(msg.namespace || ""),
-        committed: false,
-        revision: 0,
-        reason: "Session has not advertised extension capability",
-      });
-      return;
-    }
-
-    const namespace = msg.namespace;
-    const ownerEpoch = msg.ownerEpoch;
-    const expectedRevision = msg.expectedRevision;
-    const payload = msg.payload;
-
-    if (typeof namespace !== "string" || !this.validateNamespace(namespace)) {
-      writeMessage(socket, {
-        type: "extension_state_result",
-        namespace: String(namespace),
-        committed: false,
-        revision: 0,
-        reason: "Invalid namespace",
-      });
-      return;
-    }
-
-    if (typeof ownerEpoch !== "string") {
-      writeMessage(socket, {
-        type: "extension_state_result",
-        namespace,
-        committed: false,
-        revision: this.extensionStateManager.getCurrentRevision(namespace),
-        reason: "Invalid ownerEpoch",
-      });
-      return;
-    }
-
-    if (typeof expectedRevision !== "number" || !Number.isSafeInteger(expectedRevision) || expectedRevision < 0) {
-      writeMessage(socket, {
-        type: "extension_state_result",
-        namespace,
-        committed: false,
-        revision: this.extensionStateManager.getCurrentRevision(namespace),
-        reason: "Invalid expectedRevision",
-      });
-      return;
-    }
-
-    const payloadSize = serializedPayloadSize(payload);
-    if (payloadSize === null || payloadSize > MAX_EXTENSION_STATE_BYTES) {
-      writeMessage(socket, {
-        type: "extension_state_result",
-        namespace,
-        committed: false,
-        revision: this.extensionStateManager.getCurrentRevision(namespace),
-        reason: "Invalid extension state or payload exceeds 64 KiB limit",
-      });
-      return;
-    }
-
-    // Verify sender has capability for this namespace
-    const hasCapability = session.extensions?.some((ext) => ext.namespace === namespace);
-    if (!hasCapability) {
-      writeMessage(socket, {
-        type: "extension_state_result",
-        namespace,
-        committed: false,
-        revision: this.extensionStateManager.getCurrentRevision(namespace),
-        reason: "Sender does not have capability for this namespace",
-      });
-      return;
-    }
-
-    const owner = this.namespaceOwners.get(namespace);
-    if (!owner) {
-      writeMessage(socket, {
-        type: "extension_state_result",
-        namespace,
-        committed: false,
-        revision: this.extensionStateManager.getCurrentRevision(namespace),
-        reason: "No owner for this namespace",
-      });
-      return;
-    }
-
-    // Validate owner, socket, and epoch
-    if (currentId !== owner.sessionId || socket !== owner.socket || ownerEpoch !== owner.epoch) {
-      writeMessage(socket, {
-        type: "extension_state_result",
-        namespace,
-        committed: false,
-        revision: this.extensionStateManager.getCurrentRevision(namespace),
-        reason: "Owner validation failed",
-      });
-      return;
-    }
-
-    const result = this.extensionStateManager.commitState(namespace, expectedRevision, payload);
-
-    // Send result to committer
-    writeMessage(socket, {
-      type: "extension_state_result",
-      namespace,
-      committed: result.committed,
-      revision: result.revision,
-      reason: result.reason,
-    });
-
-    // If committed, broadcast new state to all capable sessions
-    if (result.committed) {
-      for (const recipientSession of this.sessions.values()) {
-        if (!recipientSession.extensions?.length) {
-          continue;
-        }
-
-        const isCapable = recipientSession.extensions.some((ext) => ext.namespace === namespace);
-        if (isCapable) {
-          writeMessage(recipientSession.socket, {
-            type: "extension_state",
-            namespace,
-            revision: result.revision,
-            payload,
-          });
-        }
-      }
-    }
-  }
-
   private shutdown(): void {
     console.log("Broker shutting down");
     
@@ -1541,8 +1056,7 @@ class IntercomBroker {
     this.sessions.clear();
     this.askEdges.clear();
     this.messageReceiptRoutes.clear();
-    this.disconnectedSessions.clear();
-    this.mailboxMessages.length = 0;
+    this.mailbox.clear();
     if (typeof LISTEN_TARGET === "string" && process.platform !== "win32") {
       try {
         removeRuntimeFile(LISTEN_TARGET, { allowSocket: true });
