@@ -1,0 +1,43 @@
+flowchart TB
+    subgraph PI["Pi Session (una per pane)"]
+        ENTRY["index.ts<br/>entry point"]
+        ENTRY --> HM["herdmesh/<br/>extension.ts — orchestrazione"]
+        ENTRY --> IC["intercom/<br/>index.ts — messaggistica"]
+
+        subgraph HMCORE["Moduli core herdmesh/"]
+            CONFIG["config.ts<br/>limiti + schemi tool"]
+            REG["registry.ts<br/>herdr-agents.json"]
+            RS["result-store.ts<br/>herdr-results.json"]
+            LIFE["lifecycle.ts<br/>operazioni + report"]
+            MON["monitoring<br/>settle / supervisePrompt"]
+            RUNT["runtime.ts<br/>adapter CLI Herdr"]
+        end
+        HM --- HMCORE
+    end
+
+    subgraph HERDR["Herdr (CLI + UI)"]
+        PANES["Pane / Tab<br/>un processo Pi per worker"]
+    end
+
+    subgraph BROKER["Intercom Broker (processo locale)"]
+        SOCK["socket Unix / named pipe"]
+        MAIL["mailbox + presenza sessioni"]
+    end
+
+    subgraph WORKERS["Worker (Pi in pane Herdr)"]
+        W1["Worker A<br/>solo herd_report"]
+        W2["Worker B<br/>allowNestedHerd"]
+    end
+
+    HM -- "herd_spawn" --> PANES
+    PANES --> W1
+    PANES --> W2
+    RUNT -- "agent wait/read/list" --> PANES
+    MON -- "watch completion" --> REG
+    W1 -- "herd_report" --> RS
+    RS -- "notify followUp" --> HM
+    HM -- "herd_wait / herd_result" --> RS
+
+    IC <-.-> SOCK
+    W1 <-.-> SOCK
+    W2 <-.-> SOCK

@@ -6,7 +6,7 @@ import {
   modelToolResultBytes,
   serializeModelText,
   utf8Bytes,
-} from "./output-bounds.ts";
+} from "./herdmesh/output-bounds.ts";
 import {
   compactReportDetails,
   compactResult,
@@ -16,7 +16,7 @@ import {
   resultFieldValue,
   serializeBoundedJson,
   textResult,
-} from "./output-projections.ts";
+} from "./herdmesh/output-projections.ts";
 
 const operation = {
   operationId: "op-123",

@@ -25,7 +25,7 @@ For a temporary checkout without installing:
 pi -e ./index.ts
 ```
 
-After installing, restart Pi. The extension registers the `herd_*` tools and the bundled `herdmesh` skill. The package also contains the protocol-compatible pi-intercom extension; see [`intercom/README.md`](intercom/README.md).
+After installing, restart Pi. The extension registers the `herd_*` tools and the bundled `herdmesh` skill. The package also bundles the Intercom messaging subsystem; see [`intercom/README.md`](intercom/README.md).
 
 For a published release, install the published package and pin a version when reproducibility matters:
 

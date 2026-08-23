@@ -1,13 +1,13 @@
 ---
-name: pi-intercom
+name: intercom
 description: |
-  Streamline session-to-session coordination with pi-intercom. Send messages,
+  Streamline session-to-session coordination with Intercom. Send messages,
   delegate tasks, and coordinate work across multiple pi sessions on the same
   machine. Use for planner-worker workflows, cross-session context sharing,
   and real-time collaboration between sessions.
 ---
 
-# Pi Intercom Skill
+# Intercom Skill
 
 Use this skill when you need to coordinate work across multiple pi sessions
 running on the same machine. Pi-intercom enables direct 1:1 messaging between
@@ -356,7 +356,7 @@ Replies to recently disconnected explicitly named senders can be queued by the b
 ### Session not appearing in list
 
 1. Check intercom is enabled: `intercom({ action: "status" })`
-2. Verify the target session has loaded pi-intercom
+2. Verify the target session has loaded Intercom
 3. Ensure both sessions are on the same machine (intercom is same-machine only)
 
 ### Message not delivered

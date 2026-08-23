@@ -20,7 +20,7 @@ Run the smallest relevant check while iterating, then run the full checks before
 | --- | --- |
 | `npm run typecheck` | TypeScript typecheck (`tsc --noEmit`) |
 | `npm test` | Root model-free tests, lifecycle tests, and the bundled Intercom test suite |
-| `npm run test:intercom` | Intercom package tests only (`npm --prefix intercom test`) |
+| `npm run test:intercom` | Intercom subsystem tests only (`node intercom/test-runner.mjs`) |
 | `npm run check:load` | Load the extension through Pi |
 | `npm run check:pack` | Inspect the npm archive contents with `npm pack --dry-run` |
 | `npm run check` | Typecheck, all tests, and extension loading |
@@ -44,13 +44,16 @@ There is no repository-wide coverage threshold or dedicated coverage script. Eve
 
 ## Maintainer boundaries
 
-- `output-bounds.ts`: UTF-8 byte limits, serialization, and compact peer identities.
-- `agent-state.ts`: normalization of live Herdr states and reconciliation with terminal operation/report outcomes.
-- `lifecycle.ts`: operation/report parsing and terminal transitions.
-- `result-store.ts` and `registry.ts`: durable results/delivery and registry locking/recovery.
-- `herdmesh.ts`: tool schemas, orchestration, context preflight, and presentation.
-- `herdr.ts`: Herdr process integration.
-- `intercom/`: bundled direct-session messaging; keep its standalone package manifest and compatibility protocol aligned.
+- `herdmesh/config.ts`: limits, tool schemas, and shared validation helpers.
+- `herdmesh/runtime.ts`: Herdr adapters and process-level helpers.
+- `herdmesh/rendering.ts`: TUI rendering for tools and notifications.
+- `herdmesh/output-bounds.ts`: UTF-8 byte limits, serialization, and compact peer identities.
+- `herdmesh/agent-state.ts`: normalization of live Herdr states and reconciliation with terminal operation/report outcomes.
+- `herdmesh/lifecycle.ts`: operation/report parsing and terminal transitions.
+- `herdmesh/result-store.ts` and `herdmesh/registry.ts`: durable results/delivery and registry locking/recovery.
+- `herdmesh/extension.ts`: tool schemas, orchestration, context preflight, and presentation.
+- `herdmesh/herdr.ts`: Herdr process integration.
+- `intercom/`: bundled direct-session messaging subsystem; it has no package manifest of its own and releases with pi-herdmesh.
 
 Fork context has a fixed preflight budget (49,152 serialized bytes and an approximately 12,000-token estimate). Rejections must retain measured values, failed checks, limits, and the recommendation to use a concise `context: "handoff"`; do not replace these with opaque errors.
 

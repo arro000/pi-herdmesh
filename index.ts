@@ -1,9 +1,9 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { createHerdmeshExtension } from "./herdmesh.js";
+import { createHerdmeshExtension } from "./herdmesh/extension.js";
 import intercomExtension from "./intercom/index.ts";
 
-export * from "./herdmesh.js";
-export * from "./diagnostics.js";
+export * from "./herdmesh/extension.js";
+export * from "./herdmesh/diagnostics.js";
 
 /** Production entry point: register the bundled extensions together. */
 export default function herdmeshExtension(pi: ExtensionAPI): void {

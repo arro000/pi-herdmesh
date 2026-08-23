@@ -3,10 +3,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadProfile, profileNames } from "./profiles.ts";
-import { MAX_REGISTRY_ENTRIES, REGISTRY_SCHEMA_VERSION, migrateRegistry, patchAgent, readRegistry, releaseSend, removeAgent, reserveInterrupt, reserveSend, updateAgent, updateRegistry, writeRegistry, registryPath } from "./registry.ts";
-import { activateOperation, correlatesOperation, createOperation, parseCompletionReport, terminalOperation } from "./lifecycle.ts";
-import { clipUtf8, serializeModelText, utf8Bytes } from "./output-bounds.ts";
+import { loadProfile, profileNames } from "./herdmesh/profiles.ts";
+import { MAX_REGISTRY_ENTRIES, REGISTRY_SCHEMA_VERSION, migrateRegistry, patchAgent, readRegistry, releaseSend, removeAgent, reserveInterrupt, reserveSend, updateAgent, updateRegistry, writeRegistry, registryPath } from "./herdmesh/registry.ts";
+import { activateOperation, correlatesOperation, createOperation, parseCompletionReport, terminalOperation } from "./herdmesh/lifecycle.ts";
+import { clipUtf8, serializeModelText, utf8Bytes } from "./herdmesh/output-bounds.ts";
 
 assert.equal(utf8Bytes("abc"), 3);
 assert.equal(utf8Bytes("😀"), 4);

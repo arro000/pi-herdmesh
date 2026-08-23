@@ -5,7 +5,7 @@ import { Type } from "typebox";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { getMarkdownTheme, SessionManager, type ExtensionAPI, type Theme } from "@earendil-works/pi-coding-agent";
 import { Container, Markdown, Text } from "@earendil-works/pi-tui";
-import { herdr, resultValue, type HerdrOptions } from "./herdr.js";
+import { herdr, resultValue } from "./herdr.js";
 import { loadProfile, profileNames } from "./profiles.js";
 import { claimOperation, finalizeInterrupt, patchAgent as patchRegistryAgent, readRegistry, releaseInterrupt, releaseSend, removeAgent, reserveInterrupt, reserveSend, updateAgent, updateRegistry, type AgentRegistryExpectation } from "./registry.js";
 import { activateOperation, correlatesOperation, createOperation, operationLabel, parseCompletionReport, terminalOperation, type AgentOperation, type CompletionOutcome, type CompletionReport } from "./lifecycle.js";
@@ -17,251 +17,25 @@ import {
   aggregateResultMessage, batchCompletionMessage, batchSpawnMessage, compactReportDetails, compactResult,
   compactToolDetails, fitNotificationBatchDetails, fitToolDetails, formatCompletionMessage, MAX_MODEL_RESULT_BYTES,
   MAX_RESULT_CONTENT_BYTES, modelVisibleResult, resultFieldPage, resultFieldValue, serializeBoundedJson, textResult,
-  type ToolDetails,
 } from "./output-projections.js";
 import { clipUtf8, compactPeerIdentity, utf8Bytes } from "./output-bounds.js";
 import { collectDiagnostics, formatDiagnostics } from "./diagnostics.js";
+import {
+  AgentId, assertPromptBudget, COMPLETION_LINES, DAY_MS, DEFAULT_BATCH_CONCURRENCY, FORK_BYTES_PER_TOKEN,
+  LAZY_HERD_TOOLS, MAX_BATCH_PROMPT_BYTES, MAX_DIAGNOSTIC_BYTES, MAX_FORK_ESTIMATED_TOKENS,
+  MAX_FORK_SERIALIZED_BYTES, MAX_INPUT_CHARS, MAX_NOTIFICATION_BATCH_RESULTS, MAX_PEER_GROUP_WORKERS,
+  MAX_RENDERED_PROMPT_BYTES, MAX_REPORT_BYTES, MAX_REPORT_ITEM_CHARS, MAX_REPORT_ITEMS,
+  MAX_REPORT_SUMMARY_CHARS, MAX_RESULT_FIELD_BYTES, NotifyPolicy, ORCHESTRATOR_TOOLS,
+  PREFLIGHT_PROMPT_OVERHEAD_BYTES, SpawnSpec, STALE_PANE_GRACE_MS, validateContextFiles,
+} from "./config.js";
+import {
+  closeChild, correlatedPrompt, delayWithAbort, listIntercomRoster, liveAgents, mapConcurrent, matchesLive,
+  operationMarker, readAgent, slug, workerOwnerFile, type HerdmeshOptions, type HerdrRunner, type LiveAgent,
+} from "./runtime.js";
+import { renderCall, renderResult, stateMark } from "./rendering.js";
+
 export { formatCompletionMessage } from "./output-projections.js";
-
-const AgentId = Type.String({ minLength: 1, maxLength: 128, description: "Herdr agent name or pane id" });
-const DAY_MS = 86_400_000;
-const COMPLETION_LINES = 40;
-const MAX_RENDERED_PROMPT_BYTES = 64 * 1024;
-const MAX_BATCH_PROMPT_BYTES = 240 * 1024;
-// Dynamic parent/deadline/correlation fields are added after pane startup.
-// Reserve enough space for them during the preflight that runs before any
-// worker process is created.
-const PREFLIGHT_PROMPT_OVERHEAD_BYTES = 1024;
-const MAX_DIAGNOSTIC_BYTES = 8 * 1024;
-const MAX_RESULT_FIELD_BYTES = 8 * 1024;
-const MAX_FORK_SERIALIZED_BYTES = 48 * 1024;
-const MAX_FORK_ESTIMATED_TOKENS = 12_000;
-const FORK_BYTES_PER_TOKEN = 3;
-const MAX_REPORT_BYTES = 64 * 1024;
-const MAX_REPORT_ITEMS = 32;
-const MAX_REPORT_ITEM_CHARS = 512;
-const MAX_REPORT_SUMMARY_CHARS = 16_000;
-const MAX_INPUT_CHARS = 32_000;
-const DEFAULT_BATCH_CONCURRENCY = 4;
-const MAX_PEER_GROUP_WORKERS = 32;
-const MAX_NOTIFICATION_BATCH_RESULTS = 32;
-const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/u;
-
-function validateContextFiles(files: unknown): string[] {
-  if (!Array.isArray(files)) return [];
-  return files.map((file, index) => {
-    if (typeof file !== "string" || file.length === 0) throw new Error(`contextFiles[${index}] must be a non-empty string`);
-    if (CONTROL_CHARACTERS.test(file) || /[\r\n]/u.test(file)) throw new Error(`contextFiles[${index}] must be a single line without control characters`);
-    if (utf8Bytes(file) > 512) throw new Error(`contextFiles[${index}] exceeds 512 UTF-8 bytes`);
-    // Keep paths data-only in the Markdown list. Quotes/backslashes are not
-    // interpreted as syntax here, while controls/newlines are rejected above.
-    return file;
-  });
-}
-
-function assertPromptBudget(prompt: string, workerName: string): number {
-  const bytes = utf8Bytes(prompt);
-  if (bytes > MAX_RENDERED_PROMPT_BYTES) {
-    throw new Error(`Rendered prompt for worker '${workerName}' exceeds ${MAX_RENDERED_PROMPT_BYTES} UTF-8 bytes (${bytes}); shorten task/profile/handoff content`);
-  }
-  return bytes;
-}
-
-/** Keep a pane disappearance recoverable across transient Herdr/list races. */
-const STALE_PANE_GRACE_MS = 5_000;
-const ORCHESTRATOR_TOOLS = new Set(["herd_spawn", "herd_ask", "herd_wait", "herd_result", "herd_peek", "herd_list", "herd_resume", "herd_interrupt", "herd_close", "herd_manage", "herd_diagnostics"]);
-const LAZY_HERD_TOOLS = new Set(["herd_ask", "herd_send", "herd_peek", "herd_list", "herd_resume", "herd_interrupt", "herd_close", "herd_diagnostics"]);
-const NotifyPolicy = StringEnum(["always", "if-not-waited", "blockers-only", "never"] as const);
-
-const SpawnSpec = Type.Object({
-  task: Type.String({ minLength: 1, maxLength: MAX_INPUT_CHARS }),
-  name: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
-  agent: Type.Optional(Type.String({ pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", description: "Exact project profile name; omit to use Pi defaults (there is no implicit 'default' profile)." })),
-  persistent: Type.Optional(Type.Boolean({ description: "Keep the pane/session reusable after settlement; successful turns become idle, while blocked/failed/interrupted turns remain resumable." })),
-  separateTab: Type.Optional(Type.Boolean()),
-  spaceName: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
-  tabName: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
-  cwd: Type.Optional(Type.String({ minLength: 1, maxLength: 4096 })),
-  timeoutMs: Type.Optional(Type.Number({ minimum: 1000, maximum: DAY_MS })),
-  waitTimeoutMs: Type.Optional(Type.Number({ minimum: 100, maximum: DAY_MS })),
-  context: Type.Optional(StringEnum(["fresh", "fork", "handoff"] as const)),
-  handoff: Type.Optional(Type.String({ maxLength: 16_000 })),
-  contextFiles: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 4096 }), { maxItems: 64 })),
-  wait: Type.Optional(Type.Boolean()),
-  notify: Type.Optional(NotifyPolicy),
-  allowNestedHerd: Type.Optional(Type.Boolean()),
-  args: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 256 }), { maxItems: 32, description: "Additional Pi CLI arguments, e.g. tool restrictions." })),
-});
-
-async function listIntercomRoster(cwd: string, timeoutMs: number): Promise<PeerIdentity[]> {
-  // Keep the vendored TypeScript module out of the package's narrow NodeNext
-  // typecheck graph; Pi/jiti loads it directly at runtime.
-  const modulePath = "./intercom/transient.ts";
-  const transient = await import(modulePath) as { listTransient(options: { cwd: string; timeoutMs: number }): Promise<PeerIdentity[]> };
-  return transient.listTransient({ cwd, timeoutMs });
-}
-
-async function mapConcurrent<T, R>(items: T[], limit: number, fn: (item: T, index: number) => Promise<R>): Promise<PromiseSettledResult<R>[]> {
-  const results: PromiseSettledResult<R>[] = new Array(items.length);
-  let cursor = 0;
-  const requested = Number.isFinite(limit) ? Math.floor(limit) : 1;
-  const concurrency = Math.max(1, Math.min(requested, items.length || 1));
-  const workers = Array.from({ length: concurrency }, async () => {
-    while (cursor < items.length) {
-      const index = cursor++;
-      try { results[index] = { status: "fulfilled", value: await fn(items[index]!, index) }; }
-      catch (reason) { results[index] = { status: "rejected", reason }; }
-    }
-  });
-  await Promise.all(workers);
-  return results;
-}
-
-/** Timer-backed waits must be cancellable so session shutdown does not retain
- * monitor closures until a stale-pane grace period expires. */
-function delayWithAbort(milliseconds: number, signal?: AbortSignal): Promise<void> {
-  if (signal?.aborted) return Promise.reject(new Error("Operation aborted"));
-  return new Promise((resolve, reject) => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const onAbort = () => {
-      if (timer !== undefined) clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
-      reject(new Error("Operation aborted"));
-    };
-    timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, Math.max(1, milliseconds));
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
-export type HerdrRunner = (args: string[], options?: HerdrOptions) => Promise<unknown>;
-
-export interface HerdmeshOptions {
-  /** Herdr command runner; production defaults to the real CLI runner. */
-  runner?: HerdrRunner;
-  /** Injectable Intercom roster lookup for deterministic readiness tests. */
-  listIntercom?: (cwd: string, timeoutMs: number) => Promise<PeerIdentity[]>;
-  /** Missing-pane grace; production default is deliberately conservative (5s). */
-  stalePaneGraceMs?: number;
-}
-
-interface LiveAgent {
-  agent?: string;
-  name?: string;
-  agent_status?: string;
-  pane_id?: string;
-  tab_id?: string;
-  workspace_id?: string;
-  state_change_seq?: number;
-}
-
-const slug = (value: string, max = 32) =>
-  value.toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, max) || "task";
-
-const matchesLive = (entry: LiveAgent, target: string) =>
-  entry.name === target || entry.agent === target || entry.pane_id === target;
-
-async function liveAgents(runner: HerdrRunner, signal?: AbortSignal): Promise<LiveAgent[]> {
-  const value = resultValue<any>(await runner(["agent", "list"], { signal, timeoutMs: 15_000 }));
-  return Array.isArray(value?.agents) ? value.agents : Array.isArray(value) ? value : [];
-}
-
-const workerOwnerFile = (cwd: string, paneId: string) => path.join(cwd, ".pi", "runtime", `herdmesh-owner-${paneId.replace(/[^A-Za-z0-9_.-]/g, "_")}.json`);
-const operationMarker = (operationId: string) => `[HERDMESH_OPERATION:${operationId}]`;
-const correlatedPrompt = (prompt: string, operationId: string) => `${prompt}\n\n${operationMarker(operationId)}`;
-
-async function readAgent(runner: HerdrRunner, target: string, afterText?: string, lines = 20, signal?: AbortSignal): Promise<string> {
-  const value = resultValue(await runner([
-    "agent", "read", target, "--source", "recent-unwrapped", "--lines", String(Math.min(100, Math.max(1, lines))),
-  ], { signal, timeoutMs: 15_000 }));
-  let raw = typeof value === "string" ? value : JSON.stringify(value, null, 2);
-  if (afterText) {
-    const marker = raw.lastIndexOf(afterText);
-    if (marker >= 0) raw = raw.slice(marker + afterText.length);
-  }
-  const outputLines = raw.split("\n");
-  const border = outputLines.findIndex((line) => /^─{20,}$/u.test(line.trim()));
-  const report = (border >= 0 ? outputLines.slice(0, border) : outputLines).slice(-Math.min(100, Math.max(1, lines))).join("\n").trim();
-  return report;
-}
-
-async function closeChild(runner: HerdrRunner, name: string, paneId: string): Promise<void> {
-  try {
-    await runner(["agent", "prompt", name, "/exit"], { timeoutMs: 5_000 });
-    await new Promise((resolve) => setTimeout(resolve, 750));
-  } catch {
-    try { await runner(["agent", "send-keys", name, "ctrl+c"], { timeoutMs: 5_000 }); } catch { /* already gone */ }
-  }
-  try { await runner(["pane", "close", paneId], { timeoutMs: 10_000 }); } catch { /* already closed */ }
-}
-
-function renderCall(action: string, target: string | undefined, theme: Theme, meta?: string): Text {
-  let output = theme.fg("toolTitle", theme.bold("herd")) + theme.fg("dim", " › ") + theme.fg("muted", action);
-  if (target) output += ` ${theme.fg("accent", target)}`;
-  if (meta) output += `\n${theme.fg("dim", `  ${meta}`)}`;
-  return new Text(output, 0, 0);
-}
-
-function stateMark(state: AgentState, theme: Theme): string {
-  switch (state) {
-    case "done": return theme.fg("success", "✓");
-    case "idle": return theme.fg("success", "○");
-    case "working": return theme.fg("warning", "◆");
-    case "starting": return theme.fg("warning", "◌");
-    case "blocked": return theme.fg("warning", "!");
-    case "closing": return theme.fg("muted", "◇");
-    case "failed": return theme.fg("error", "×");
-    case "interrupted": return theme.fg("warning", "Ⅱ");
-    default: return theme.fg("dim", "?");
-  }
-}
-
-function elapsedSince(value: string | undefined): string {
-  if (!value) return "--:--";
-  const seconds = Math.max(0, Math.floor((Date.now() - Date.parse(value)) / 1000));
-  return `${String(Math.floor(seconds / 60)).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`;
-}
-
-function renderResult(result: any, options: { expanded: boolean; isPartial?: boolean }, theme: Theme): Text | Container {
-  const details = result.details as ToolDetails | undefined;
-  if (options.isPartial) {
-    const raw = String(result.content?.[0]?.text ?? "Working").replace(/…/g, "");
-    return new Text(`${theme.fg("warning", "◌")} ${theme.fg("muted", raw)}`, 0, 0);
-  }
-  if (details?.agents) {
-    const profiles = details.profiles ?? [];
-    if (details.agents.length === 0) {
-      const suffix = profiles.length > 0 && options.expanded ? `\n${theme.fg("dim", `profiles  ${profiles.join(" · ")}`)}` : "";
-      return new Text(`${theme.fg("dim", "○")} ${theme.fg("muted", "No managed agents")}${suffix}`, 0, 0);
-    }
-    let output = theme.fg("muted", `${details.agents.length} managed agent${details.agents.length === 1 ? "" : "s"}`);
-    for (const agent of details.agents) {
-      const mode = agent.persistent ? "persistent" : "ephemeral";
-      const line = `${stateMark(agent.state, theme)} ${theme.fg("accent", agent.name)} ${theme.fg("muted", agent.state)} ${theme.fg("dim", `· ${mode} · ${elapsedSince(agent.activeOperation?.startedAt ?? agent.createdAt)}`)}`;
-      output += `\n${theme.fg("dim", "┌─")} ${line}\n${theme.fg("dim", "└─")} ${theme.fg("dim", options.expanded ? `${agent.role} · ${agent.paneId}${agent.task ? ` · ${agent.task.slice(0, 80)}` : ""}` : "working timer / context available in expanded view")}`;
-    }
-    if (options.expanded && profiles.length > 0) output += `\n${theme.fg("dim", `profiles  ${profiles.join(" · ")}`)}`;
-    return new Text(output, 0, 0);
-  }
-  const agent = details?.agent;
-  const state = agent?.state ?? (details?.action === "close" ? "done" : "idle");
-  const label = agent?.name ?? details?.action ?? "done";
-  let output = `${stateMark(state, theme)} ${theme.fg("accent", label)}`;
-  if (agent) output += ` ${theme.fg("muted", agent.state)} ${theme.fg("dim", `· ${agent.persistent ? "persistent" : "ephemeral"}`)}`;
-  const operation = details?.operation ?? agent?.activeOperation;
-  if (operation) output += ` ${theme.fg("dim", `· ${operationLabel(operation)}`)}`;
-  if (details?.message) {
-    const message = details.message.length > 160 ? `${details.message.slice(0, 157)}...` : details.message;
-    output += `\n${theme.fg("dim", `  ${message}`)}`;
-  }
-  if (!options.expanded || !details?.report) return new Text(output, 0, 0);
-  const container = new Container();
-  container.addChild(new Text(output, 0, 0));
-  container.addChild(new Markdown(details.report.raw, 0, 0, getMarkdownTheme()));
-  return container;
-}
+export type { HerdmeshOptions, HerdrRunner } from "./runtime.js";
 
 export function createHerdmeshExtension(
   optionsOrRunner: HerdmeshOptions | HerdrRunner = {},

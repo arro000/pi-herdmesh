@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test, { after, before } from "node:test";
-import { herdr, resultValue } from "./herdr.ts";
+import { herdr, resultValue } from "./herdmesh/herdr.ts";
 
 const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-herdmesh-herdr-mock-"));
 const mockPath = path.join(fixtureDir, "herdr");

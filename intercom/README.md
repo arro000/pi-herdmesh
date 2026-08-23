@@ -1,4 +1,4 @@
-# Pi Intercom
+# Intercom
 
 Direct 1:1 messaging between pi sessions on the same machine. Send context, findings, or requests from one session to another — whether you're driving the conversation or letting agents coordinate.
 
@@ -8,57 +8,49 @@ User flow: press Alt+M or run /intercom to pick a session and send a message
 
 ## Why
 
-Sometimes you're running multiple pi sessions — one researching, one executing, one reviewing. Pi-intercom lets you:
+Sometimes you're running multiple pi sessions — one researching, one executing, one reviewing. Intercom lets you:
 
 - **User-driven orchestration** — Send context or findings from your research session to your execution session
 - **Agent collaboration** — An agent can reach out to another session when it needs help or wants to share results
 - **Session awareness** — See what other pi sessions are running and their current status
 
-Unlike pi-messenger (a shared chat room for multi-agent swarms), pi-intercom is for targeted 1:1 communication where you pick the recipient.
+Unlike a shared chat room for multi-agent swarms, Intercom is for targeted 1:1 communication where you pick the recipient.
 
-Pi-intercom also integrates well with [pi-subagents](https://github.com/nicobailon/pi-subagents): delegated child agents get a child-only `contact_supervisor` tool when `pi-subagents` supplies bridge metadata. Use `reason: "need_decision"` for blocking clarification, `reason: "interview_request"` for multiple structured supervisor answers, and `reason: "progress_update"` for meaningful plan-changing updates. Normal sessions only see the regular `intercom` tool.
+Intercom also integrates well with [pi-subagents](https://github.com/nicobailon/pi-subagents): delegated child agents get a child-only `contact_supervisor` tool when `pi-subagents` supplies bridge metadata. Use `reason: "need_decision"` for blocking clarification, `reason: "interview_request"` for multiple structured supervisor answers, and `reason: "progress_update"` for meaningful plan-changing updates. Normal sessions only see the regular `intercom` tool.
 
 ## In One Minute
 
-Each pi session that has `pi-intercom` loaded and enabled connects to a tiny local broker over a local IPC transport. The broker keeps track of connected sessions and routes direct messages to the one you target by name or session ID. The extension gives you both a tool (`intercom`) and a small overlay UI (`/intercom` or `Alt+M`). Incoming messages are rendered inline inside the recipient session, can trigger a turn immediately by default, and are also stored in Pi session history as extension entries. If you want a stricter local trust posture, `inboundTrigger` can reduce or disable auto-triggering.
+Each pi session that has Intercom loaded and enabled connects to a tiny local broker over a local IPC transport. The broker keeps track of connected sessions and routes direct messages to the one you target by name or session ID. The extension gives you both a tool (`intercom`) and a small overlay UI (`/intercom` or `Alt+M`). Incoming messages are rendered inline inside the recipient session, can trigger a turn immediately by default, and are also stored in Pi session history as extension entries. If you want a stricter local trust posture, `inboundTrigger` can reduce or disable auto-triggering.
 
 ## Install
 
-Pi-intercom is available either as a standalone package or bundled with Herdmesh.
+Intercom is bundled with [Herdmesh](../README.md); installing Herdmesh provides this `intercom/` extension, broker, UI, config, extension API, and skill. It preserves the existing `~/.pi/agent/intercom` configuration and broker protocol.
 
-Standalone:
-
-```bash
-pi install npm:pi-intercom
-```
-
-When using [Herdmesh](../README.md), install Herdmesh instead; its package contains this `intercom/` extension, broker, UI, config, extension API, and skill. Do not install a second copy unless you intentionally need a separate version. The bundled package is protocol-compatible with pi-intercom 0.10.2 and preserves the existing `~/.pi/agent/intercom` configuration and broker protocol.
-
-After installation, restart Pi. The extension auto-connects to the broker on startup and registers the bundled `pi-intercom` skill for common coordination patterns.
+After installation, restart Pi. The extension auto-connects to the broker on startup and registers the bundled `intercom` skill for common coordination patterns.
 
 **Recommended:** Add this snippet to your project's `AGENTS.md` to help agents understand when to coordinate across sessions:
 
 ```xml
-<pi-intercom>
-Coordinate with other local pi sessions on related codebases. Use `/skill:pi-intercom` for patterns.
+<intercom>
+Coordinate with other local pi sessions on related codebases. Use `/skill:intercom` for patterns.
 
 **When:** Same codebase (parallel work), reference codebase (consulting patterns), related repos (shared libraries).
 
 **Not when:** Unrelated codebases, trivial questions, or when you can proceed independently.
 
 **Principle:** Prefer `send` for notifications; `ask` only when blocked waiting for input.
-</pi-intercom>
+</intercom>
 ```
 
 A session becomes intercom-connected when all of these are true:
-- the `pi-intercom` extension is installed and loaded in that session
+- the Intercom extension is installed and loaded in that session
 - `enabled` is not set to `false` in the intercom config file, which defaults to `~/.pi/agent/intercom/config.json`
 - the session has started or reloaded after the extension was installed
 - the local broker is running or can be auto-started
 
 The session list only shows intercom-connected sessions, not every open Pi process on the machine.
 
-If a session is unnamed, pi-intercom exposes a collision-resistant runtime-only fallback alias like `subagent-chat-1a2b3c4d-5e6f-7a8b` so other connected sessions can target it. That alias is not persisted as the Pi session title or treated as a reconnect identity, so `pi --resume` can keep showing the transcript snippet without allowing a different unnamed process to inherit queued mail.
+If a session is unnamed, Intercom exposes a collision-resistant runtime-only fallback alias like `subagent-chat-1a2b3c4d-5e6f-7a8b` so other connected sessions can target it. That alias is not persisted as the Pi session title or treated as a reconnect identity, so `pi --resume` can keep showing the transcript snippet without allowing a different unnamed process to inherit queued mail.
 
 ## Quick Start
 
@@ -72,7 +64,7 @@ Press **Alt+M** or type `/intercom` to open the session list overlay:
 
 ### From the Agent
 
-The agent can list sessions and send messages using the `intercom` tool. Tool calls and results render as compact transcript rows so send/ask/reply flows are easy to scan. Use `/intercom-id` to insert a handoff snippet for the current session's stable intercom target into the editor. For common patterns like planner-worker delegation, the bundled `pi-intercom` skill provides copy-paste ready examples:
+The agent can list sessions and send messages using the `intercom` tool. Tool calls and results render as compact transcript rows so send/ask/reply flows are easy to scan. Use `/intercom-id` to insert a handoff snippet for the current session's stable intercom target into the editor. For common patterns like planner-worker delegation, the bundled `intercom` skill provides copy-paste ready examples:
 
 ```typescript
 // List active sessions
@@ -133,7 +125,7 @@ The reply hint (enabled by default) includes the exact inbound `replyTo` ID in `
 
 ## Workflow: Planner-Worker Coordination
 
-The most natural use of pi-intercom is splitting a task between two sessions — one holds the big picture, the other does the hands-on work. When the worker hits an ambiguity ("should I optimize for readability or performance here?"), they ask without losing context.
+The most natural use of Intercom is splitting a task between two sessions — one holds the big picture, the other does the hands-on work. When the worker hits an ambiguity ("should I optimize for readability or performance here?"), they ask without losing context.
 
 ### Setup
 
@@ -226,7 +218,7 @@ This matters because the agent receiving the message doesn't need to reconstruct
 
 `reply` is receiver-side sugar for replying to an inbound ask. The generated hint supplies `replyTo`, targeting that exact sender and message deterministically. Without `replyTo`, the current triggered ask or single unresolved ask remains a compatibility fallback. If multiple asks are pending, use `intercom({ action: "pending" })` and pass the listed message ID as `replyTo`. A `replyTo` value is a message ID, not a session name or the outbound `messageId` of a different message.
 
-The broker keeps a bounded in-memory mailbox for recently disconnected explicitly named sessions. If a lightweight CLI sender asks a long-running session something and exits before the answer, the later `reply` is accepted into that mailbox instead of failing with `Session not found`; a process that reconnects with the same explicit name and directory receives the queued reply. Runtime-only unnamed-session aliases never transfer mailbox ownership, and routing never remaps mail back to its sender. This is per-broker runtime state, not durable storage across broker restarts. A compatible live broker is always reused; the mailbox is lost only when an actually revision-incompatible broker is terminated for an implementation upgrade (or the broker otherwise crashes), not when clients merely reconnect or perform health checks. When a Pi session is started in a Herdr-managed pane, pi-intercom detects Herdr's owner marker and steers mailbox mail until the first `agent_start`; this prevents queued inbound mail from triggering a turn before Herdr injects the worker task.
+The broker keeps a bounded in-memory mailbox for recently disconnected explicitly named sessions. If a lightweight CLI sender asks a long-running session something and exits before the answer, the later `reply` is accepted into that mailbox instead of failing with `Session not found`; a process that reconnects with the same explicit name and directory receives the queued reply. Runtime-only unnamed-session aliases never transfer mailbox ownership, and routing never remaps mail back to its sender. This is per-broker runtime state, not durable storage across broker restarts. A compatible live broker is always reused; the mailbox is lost only when an actually revision-incompatible broker is terminated for an implementation upgrade (or the broker otherwise crashes), not when clients merely reconnect or perform health checks. When a Pi session is started in a Herdr-managed pane, Intercom detects Herdr's owner marker and steers mailbox mail until the first `agent_start`; this prevents queued inbound mail from triggering a turn before Herdr injects the worker task.
 
 Incoming messages carry diagnostic metadata end to end: stable message ID, sender sequence, sender timestamp, broker receive/delivery timestamps, receiver receive timestamp, and injection timestamp. Connected interactive receivers emit `receiver_received`, `acknowledged`, and `injected` as they hand messages to Pi; duplicate IDs are acknowledged but injected at most once per receiving session. Broker mailbox delivery for temporarily disconnected targets can still report queued delivery. If an `ask` times out, the timeout names the message ID and last known delivery state. Timeout is not cancellation: an injected or broker-queued message may remain actionable unless an explicit cancellation path says otherwise.
 
@@ -368,7 +360,7 @@ Only registered in sessions where `pi-subagents` supplied the required child bri
 
 **`list`** — Returns the current session plus other active intercom-connected sessions with name, short ID, working directory, model, and live status. Status is derived automatically from Pi lifecycle events: `idle`, `thinking`, or `tool:<name>`.
 
-**`send`** — Sends a message to the specified session and returns immediately after delivery. If the destination has exactly one pending inbound ask, `send` infers the message is its answer and returns `Reply sent to <target> (inferred from pending ask)`; zero or multiple matches remain unthreaded sends. Set `confirmSend: true` to confirm ordinary and inferred sends. A caller-supplied `replyTo` skips confirmation. `to` alone resolves globally across all live sessions. `cwd` alone targets the sole live peer in that directory. `to` plus `cwd` requires that peer to be in the directory. With `openProjectPaneIfMissing: true`, pi-intercom opens a visible Herdr project pane, starts Pi there, waits for that session to register, then delivers the message through normal intercom routing.
+**`send`** — Sends a message to the specified session and returns immediately after delivery. If the destination has exactly one pending inbound ask, `send` infers the message is its answer and returns `Reply sent to <target> (inferred from pending ask)`; zero or multiple matches remain unthreaded sends. Set `confirmSend: true` to confirm ordinary and inferred sends. A caller-supplied `replyTo` skips confirmation. `to` alone resolves globally across all live sessions. `cwd` alone targets the sole live peer in that directory. `to` plus `cwd` requires that peer to be in the directory. With `openProjectPaneIfMissing: true`, Intercom opens a visible Herdr project pane, starts Pi there, waits for that session to register, then delivers the message through normal intercom routing.
 
 **`ask`** — Requires a currently connected recipient, sends a message, and waits for the recipient to reply (10-minute timeout by default; configurable with `PI_INTERCOM_ASK_TIMEOUT_MS`). A disconnected target fails immediately rather than queueing a blocking request. The reply is returned as the tool result. No confirmation dialog. Only one pending `ask` is allowed per session at a time. Use this when the agent needs the answer to continue working. The same `to`, `cwd`, and `openProjectPaneIfMissing` targeting rules apply.
 
@@ -417,7 +409,7 @@ Create `~/.pi/agent/intercom/config.json`:
 | `replyHint` | true | Include reply instruction in incoming messages |
 | `status` | — | Optional custom status suffix shown after the automatic lifecycle status, for example `thinking · researching` |
 
-If `config.json` cannot be parsed or contains an invalid value, pi-intercom logs the error and fails closed for inbound broker auto-triggering by using `inboundTrigger: "never"` until the config is fixed.
+If `config.json` cannot be parsed or contains an invalid value, Intercom logs the error and fails closed for inbound broker auto-triggering by using `inboundTrigger: "never"` until the config is fixed.
 
 Custom broker commands are trusted local configuration: anyone who can edit this config can choose the executable used for future broker auto-spawns. For example, if you have Bun installed and want it to start the broker directly, use:
 
@@ -428,9 +420,9 @@ Custom broker commands are trusted local configuration: anyone who can edit this
 }
 ```
 
-Pi-intercom publishes live session status automatically. Sessions register as `idle`, switch to `thinking` while the agent is running, show `tool:<name>` during tool execution, and return to `idle` on agent completion. If `status` is set in config, it is appended as context instead of replacing the lifecycle status.
+Intercom publishes live session status automatically. Sessions register as `idle`, switch to `thinking` while the agent is running, show `tool:<name>` during tool execution, and return to `idle` on agent completion. If `status` is set in config, it is appended as context instead of replacing the lifecycle status.
 
-By default, runtime state and config live under `~/.pi/agent/intercom`. If Pi is launched with `PI_CODING_AGENT_DIR`, pi-intercom uses `$PI_CODING_AGENT_DIR/intercom` instead, including `config.json`, broker PID/lock files, sockets, and launcher state.
+By default, runtime state and config live under `~/.pi/agent/intercom`. If Pi is launched with `PI_CODING_AGENT_DIR`, Intercom uses `$PI_CODING_AGENT_DIR/intercom` instead, including `config.json`, broker PID/lock files, sockets, and launcher state.
 
 ## Extension channels
 
@@ -443,7 +435,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   INTERCOM_EXTENSION_REGISTER_EVENT,
   type IntercomExtensionChannel,
-} from "pi-intercom/extension-api.ts";
+} from "./intercom/extension-api.ts";
 
 export default function (pi: ExtensionAPI) {
   let channel: IntercomExtensionChannel | undefined;
@@ -517,15 +509,15 @@ Supported `config.json` keys include `stableId` for restart-stable addressing, `
 
 ## Design Decisions
 
-**Local IPC instead of TCP.** Same-machine only by design. `pi-intercom` uses Unix sockets on macOS/Linux and a named pipe on Windows, which keeps setup simple and avoids port management. Windows TCP is available only as an explicit escape hatch with `PI_INTERCOM_TRANSPORT=tcp` (or `PI_INTERCOM_TCP=1`) for environments where named pipes are blocked. In that mode the broker binds a dynamic `127.0.0.1` port, records the endpoint plus a local secret under the intercom state dir, and requires that secret before health or registration succeeds. Health replies do not echo the secret, so a random localhost process cannot discover it through the broker protocol.
+**Local IPC instead of TCP.** Same-machine only by design. Intercom uses Unix sockets on macOS/Linux and a named pipe on Windows, which keeps setup simple and avoids port management. Windows TCP is available only as an explicit escape hatch with `PI_INTERCOM_TRANSPORT=tcp` (or `PI_INTERCOM_TCP=1`) for environments where named pipes are blocked. In that mode the broker binds a dynamic `127.0.0.1` port, records the endpoint plus a local secret under the intercom state dir, and requires that secret before health or registration succeeds. Health replies do not echo the secret, so a random localhost process cannot discover it through the broker protocol.
 
 **Auto-spawn with file lock.** The broker starts on first connection and exits after 5 seconds idle. There is no daemon to manage. A spawn lock file, keyed by PID and timestamp, prevents duplicate brokers when multiple sessions start at once.
 
 **`ask` stays client-side.** The broker still routes plain messages; it does not have a special request/response mode for `ask`. The client waits for a matching reply before it triggers a new turn, then returns that reply as the tool result. Reply hints make that flow practical by showing the recipient the exact `reply` call and `replyTo` message ID to use. Separately, `list` / `sessions` now carry a `requestId` so a delayed session-list reply cannot be mistaken for a newer one.
 
-## pi-intercom vs pi-messenger
+## Intercom vs pi-messenger
 
-| Aspect | pi-intercom | pi-messenger |
+| Aspect | Intercom | pi-messenger |
 |--------|-------------|--------------|
 | **Model** | Direct 1:1 messaging | Shared chat room |
 | **Primary use** | User orchestrating sessions | Autonomous agent coordination |
@@ -533,32 +525,34 @@ Supported `config.json` keys include `stableId` for restart-stable addressing, `
 | **Messages** | Private, session-to-session | Broadcast to all agents |
 | **Persistence** | In Pi session history | Shared coordination files |
 
-Use pi-messenger for multi-agent swarms working on a shared task. Use pi-intercom when you want to manually coordinate your own sessions or have one agent reach out to another specific session.
+Use pi-messenger for multi-agent swarms working on a shared task. Use Intercom when you want to manually coordinate your own sessions or have one agent reach out to another specific session.
 
 ## File Structure
 
 ```
-~/.pi/agent/extensions/pi-intercom/
-├── package.json
+<herdmesh package>
 ├── index.ts              # Extension entry point
-├── types.ts              # SessionInfo, Message, protocol types
-├── config.ts             # Config loading
-├── project-agent.ts      # Herdr project-pane launch and cwd target resolution
-├── broker/
-│   ├── broker.ts         # Broker process
-│   ├── client.ts         # IntercomClient class
-│   ├── framing.ts        # Length-prefixed JSON protocol
-│   ├── paths.ts          # Platform-specific socket/pipe paths
-│   ├── spawn.ts          # Auto-spawn logic with lock file
-│   ├── spawn.test.ts     # Broker spawn tests
-│   └── paths.test.ts     # Path resolution tests
-├── ui/
-│   ├── session-list.ts   # Session selection overlay
-│   ├── compose.ts        # Message composition overlay
-│   └── inline-message.ts # Received message display
-└── skills/
-    └── pi-intercom/
-        └── SKILL.md      # Bundled skill for common patterns
+├── herdmesh/             # Orchestration core (tools, registry, lifecycle)
+├── intercom/
+│   ├── index.ts          # Messaging extension entry point
+│   ├── types.ts          # SessionInfo, Message, protocol types
+│   ├── config.ts         # Config loading
+│   ├── project-agent.ts  # Herdr project-pane launch and cwd target resolution
+│   ├── broker/
+│   │   ├── broker.ts     # Broker process
+│   │   ├── client.ts     # IntercomClient class
+│   │   ├── framing.ts    # Length-prefixed JSON protocol
+│   │   ├── paths.ts      # Platform-specific socket/pipe paths
+│   │   ├── spawn.ts      # Auto-spawn logic with lock file
+│   │   ├── spawn.test.ts # Broker spawn tests
+│   │   └── paths.test.ts # Path resolution tests
+│   ├── ui/
+│   │   ├── session-list.ts   # Session selection overlay
+│   │   ├── compose.ts        # Message composition overlay
+│   │   └── inline-message.ts # Received message display
+│   └── skills/
+│       └── intercom/
+│           └── SKILL.md      # Bundled skill for common patterns
 ```
 
 ## Limitations
@@ -566,5 +560,5 @@ Use pi-messenger for multi-agent swarms working on a shared task. Use pi-interco
 - **Same machine only** — Uses local sockets/pipes, no network support
 - **No dedicated intercom log** — Messages are kept in Pi session history, but there is no separate intercom transcript or inbox
 - **No attachments UI** — `file`, `snippet`, and `context` attachments are supported in the protocol, but not in the compose overlay
-- **Only connected sessions appear** — The list shows Pi sessions that have loaded `pi-intercom` and successfully registered with the broker, not every open Pi process on the machine
+- **Only connected sessions appear** — The list shows Pi sessions that have loaded Intercom and successfully registered with the broker, not every open Pi process on the machine
 - **Broker lifecycle** — The broker auto-spawns on first use and exits when idle; sessions reconnect automatically if the broker restarts

@@ -538,7 +538,7 @@ test("non-UI busy sessions refuse inbound work and UI commands remain safe at th
     };
     const uiCtx = { ...ctx, hasUI: true, mode: "tui", ui: uiEditor };
     await pi.commands.get("intercom-id").handler([], uiCtx);
-    assert.match(uiEditor.value, /pi-intercom/);
+    assert.match(uiEditor.value, /intercom\(\{ action: "send"/);
     await pi.commands.get("intercom").handler([], uiCtx);
     assert.equal(pi.messages.length, 0);
 

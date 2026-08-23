@@ -27,21 +27,11 @@
     "examples",
     "skills",
     "index.ts",
-    "herdmesh.ts",
-    "agent-state.ts",
-    "output-bounds.ts",
-    "output-projections.ts",
-    "diagnostics.ts",
-    "durable-store.ts",
-    "lifecycle.ts",
-    "herdr.ts",
-    "profiles.ts",
-    "registry.ts",
-    "result-store.ts",
-    "types.ts",
+    "herdmesh",
     "intercom",
     "!intercom/**/*.test.ts",
     "!intercom/test/**",
+    "!intercom/test-runner.mjs",
     "!intercom/test-runner.mjs",
     "README.md",
     "CHANGELOG.md",
@@ -52,7 +42,7 @@
   ],
   "scripts": {
     "test": "tsx test.mjs && tsx agent-state.test.mjs && tsx output-bounds.test.mjs && tsx herdr.test.mjs && tsx durable-store.test.mjs && tsx result-store.test.mjs && tsx diagnostics.test.mjs && tsx --test lifecycle-output-fuzz.test.mjs && tsx --test soak-fault.test.mjs && tsx --test lifecycle.e2e.test.mjs && npm run test:intercom",
-    "test:intercom": "npm --prefix intercom test",
+    "test:intercom": "node intercom/test-runner.mjs",
     "test:coverage": "c8 --all --check-coverage --lines=75 --statements=75 --branches=75 --functions=80 --include='*.ts' --include='intercom/**/*.ts' --exclude='**/*.test.ts' --exclude='node_modules/**' --reporter=text --reporter=json-summary npm test",
     "check:load": "pi -e ./index.ts --list-models",
     "check": "npm run typecheck && npm test && npm run check:load",
@@ -73,7 +63,8 @@
       "./index.ts"
     ],
     "skills": [
-      "./skills"
+      "./skills",
+      "./intercom/skills"
     ]
   },
   "devDependencies": {

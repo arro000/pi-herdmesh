@@ -8,5 +8,5 @@
     "noEmit": true,
     "types": ["node"]
   },
-  "include": ["herdmesh.ts", "herdr.ts", "lifecycle.ts", "profiles.ts", "registry.ts", "result-store.ts", "types.ts"]
+  "include": ["herdmesh/**/*.ts"]
 }

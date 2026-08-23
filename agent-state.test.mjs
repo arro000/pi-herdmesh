@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { normalizeLiveState, reconcileAgentState } from "./agent-state.ts";
+import { normalizeLiveState, reconcileAgentState } from "./herdmesh/agent-state.ts";
 
 const base = (overrides = {}) => ({
   id: "a", name: "worker", role: "worker", paneId: "pane", cwd: ".",

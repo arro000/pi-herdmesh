@@ -1,0 +1,22 @@
+sequenceDiagram
+    participant P as Parent (sessione Pi)
+    participant H as Herd tools
+    participant HR as Herdr CLI
+    participant W as Worker (pane)
+    participant R as Registry/Results (disco)
+
+    P->>H: herd_spawn(task)
+    H->>H: preflight budget prompt (UTF-8 bytes)
+    H->>HR: tab create + agent start (--name, marker owner)
+    HR-->>H: pane_id
+    H->>R: INSERT riga worker (operazione attiva)
+    opt peerGroup
+        H->>H: attende identita Intercom dei peer
+    end
+    H->>W: prompt (task + operation ID + marker)
+    Note over W: il worker chiama herd_report<br/>esattamente una volta
+    W->>R: report strutturato (outcome/files/checks/risks)
+    H->>HR: agent wait --until idle/done/blocked
+    H->>R: CAS su generazione operazione → stato terminale
+    R-->>P: notifica followUp (batch se piu worker)
+    P->>H: herd_result(operationId)

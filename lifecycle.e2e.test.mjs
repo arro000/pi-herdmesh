@@ -3,10 +3,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { createHerdmeshExtension, formatCompletionMessage } from "./herdmesh.ts";
-import { createOperation, parseCompletionReport } from "./lifecycle.ts";
-import { readRegistry, registryPath, writeRegistry } from "./registry.ts";
-import { readResults, commitResult, findResult } from "./result-store.ts";
+import { createHerdmeshExtension, formatCompletionMessage } from "./herdmesh/extension.ts";
+import { createOperation, parseCompletionReport } from "./herdmesh/lifecycle.ts";
+import { readRegistry, registryPath, writeRegistry } from "./herdmesh/registry.ts";
+import { readResults, commitResult, findResult } from "./herdmesh/result-store.ts";
 
 class FakeHerdr {
   constructor() {
