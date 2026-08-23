@@ -40,6 +40,18 @@ assert.throws(() => commitResult(cwd, { ...base, operationId: "contended", opera
 assert.equal(fs.existsSync(malformedLock), true);
 fs.unlinkSync(malformedLock);
 assert.equal(findResult(cwd, "op-1").operationId, "op-1");
+// A valid read should consume the bounded durable file only once; compaction
+// metadata comes from the same parse rather than a redundant second read.
+const originalReadSync = fs.readSync;
+let durableReads = 0;
+fs.readSync = (...args) => { durableReads++; return originalReadSync(...args); };
+try {
+  readResults(cwd);
+  // One data read plus one EOF probe, rather than two full file passes.
+  assert.equal(durableReads, 2);
+} finally {
+  fs.readSync = originalReadSync;
+}
 // Legacy arrays and the 0.2.x `version` envelope remain readable and are
 // explicitly migrated with a durable backup.
 const legacyCwd = fs.mkdtempSync(path.join(os.tmpdir(), "herd-results-legacy-"));

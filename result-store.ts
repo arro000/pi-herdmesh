@@ -16,7 +16,13 @@ export interface CompletionResultInput extends Omit<CompletionResult, "completed
 export const RESULT_STORE_SCHEMA_VERSION = 1;
 interface Store { schemaVersion: 1; /** Legacy alias retained for 0.2.x readers. */ version?: 1; results: CompletionResult[] }
 type StoreFormat = "current" | "legacy" | "corrupt" | "future" | "missing";
-interface StoreRead { results: CompletionResult[]; format: StoreFormat; futureVersion?: number }
+interface StoreRead {
+  results: CompletionResult[];
+  format: StoreFormat;
+  futureVersion?: number;
+  /** Whether the source contained records discarded by validation. */
+  invalidRecords?: boolean;
+}
 
 const FILE_SIZE = 1024 * 1024;
 const MAX_RESULTS = 200;
@@ -41,21 +47,29 @@ function valid(value: unknown): value is CompletionResult {
 function parseStore(value: unknown): StoreRead {
   // Bare result arrays were used by early/0.2.x builds. The legacy object
   // used `version: 1`; both are read and upgraded on the next write.
-  if (Array.isArray(value)) return { results: value.filter(valid), format: "legacy" };
+  if (Array.isArray(value)) {
+    const results = value.filter(valid);
+    return { results, format: "legacy", invalidRecords: results.length !== value.length };
+  }
   if (!value || typeof value !== "object") return { results: [], format: "corrupt" };
   const document = value as { schemaVersion?: unknown; version?: unknown; results?: unknown };
   const hasSchemaVersion = Object.prototype.hasOwnProperty.call(document, "schemaVersion");
   const version = hasSchemaVersion ? document.schemaVersion : document.version;
   if (!hasSchemaVersion && (version === undefined || version === 0 || version === 1)) {
-    return Array.isArray(document.results) ? { results: document.results.filter(valid), format: "legacy" } : { results: [], format: "corrupt" };
+    if (!Array.isArray(document.results)) return { results: [], format: "corrupt" };
+    const results = document.results.filter(valid);
+    return { results, format: "legacy", invalidRecords: results.length !== document.results.length };
   }
   if (version === 0) {
-    return Array.isArray(document.results) ? { results: document.results.filter(valid), format: "legacy" } : { results: [], format: "corrupt" };
+    if (!Array.isArray(document.results)) return { results: [], format: "corrupt" };
+    const results = document.results.filter(valid);
+    return { results, format: "legacy", invalidRecords: results.length !== document.results.length };
   }
   if (typeof version !== "number" || !Number.isInteger(version) || version < 0) return { results: [], format: "corrupt" };
   if (version > RESULT_STORE_SCHEMA_VERSION) return { results: [], format: "future", futureVersion: version };
   if (hasSchemaVersion && version === RESULT_STORE_SCHEMA_VERSION && Array.isArray(document.results)) {
-    return { results: document.results.filter(valid), format: "current" };
+    const results = document.results.filter(valid);
+    return { results, format: "current", invalidRecords: results.length !== document.results.length };
   }
   return { results: [], format: "corrupt" };
 }
@@ -120,15 +134,9 @@ export function readResults(cwd: string): CompletionResult[] {
   // understand.
   if (store.format === "future") return [];
   const active = store.results.filter((result) => Date.parse(result.expiresAt) > now);
-  let hasInvalidRecords = false;
-  try {
-    const parsed = JSON.parse(readRegularFile(file)) as Partial<Store> | unknown[];
-    const rawResults = Array.isArray(parsed) ? parsed : parsed && typeof parsed === "object" ? parsed.results : undefined;
-    hasInvalidRecords = Array.isArray(rawResults) && rawResults.length !== store.results.length;
-  } catch (error) {
-    if (isUnsafeRuntimePath(error)) throw error;
-    // Corrupt/non-JSON files are left for the next explicit commit to replace.
-  }
+  // parseStore already tracks discarded records, avoiding a second bounded
+  // read of potentially large durable state on every compaction check.
+  const hasInvalidRecords = store.invalidRecords === true;
 
   // Expiry and validation are durable lifecycle boundaries, not only
   // read-time filters. A project that stops producing results must not retain
