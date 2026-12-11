@@ -6,7 +6,9 @@
     "strict": true,
     "skipLibCheck": true,
     "noEmit": true,
+    "allowImportingTsExtensions": true,
     "types": ["node"]
   },
-  "include": ["herdmesh/**/*.ts"]
+  "include": ["index.ts", "herdmesh/**/*.ts", "intercom/**/*.ts"],
+  "exclude": ["**/*.test.ts"]
 }

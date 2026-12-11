@@ -1,4 +1,3 @@
-import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { utf8Bytes } from "./output-bounds.js";
 
@@ -26,7 +25,7 @@ export const STALE_PANE_GRACE_MS = 5_000;
 export const ORCHESTRATOR_TOOLS = new Set(["herd_spawn", "herd_ask", "herd_wait", "herd_result", "herd_peek", "herd_list", "herd_resume", "herd_interrupt", "herd_close", "herd_manage", "herd_diagnostics"]);
 export const LAZY_HERD_TOOLS = new Set(["herd_ask", "herd_send", "herd_peek", "herd_list", "herd_resume", "herd_interrupt", "herd_close", "herd_diagnostics"]);
 export const AgentId = Type.String({ minLength: 1, maxLength: 128, description: "Herdr agent name or pane id" });
-export const NotifyPolicy = StringEnum(["always", "if-not-waited", "blockers-only", "never"] as const);
+export const NotifyPolicy = Type.Enum(["always", "if-not-waited", "blockers-only", "never"] as const, { type: "string" });
 
 export const SpawnSpec = Type.Object({
   task: Type.String({ minLength: 1, maxLength: MAX_INPUT_CHARS }),
@@ -39,7 +38,7 @@ export const SpawnSpec = Type.Object({
   cwd: Type.Optional(Type.String({ minLength: 1, maxLength: 4096 })),
   timeoutMs: Type.Optional(Type.Number({ minimum: 1000, maximum: DAY_MS })),
   waitTimeoutMs: Type.Optional(Type.Number({ minimum: 100, maximum: DAY_MS })),
-  context: Type.Optional(StringEnum(["fresh", "fork", "handoff"] as const)),
+  context: Type.Optional(Type.Enum(["fresh", "fork", "handoff"] as const, { type: "string" })),
   handoff: Type.Optional(Type.String({ maxLength: 16_000 })),
   contextFiles: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 4096 }), { maxItems: 64 })),
   wait: Type.Optional(Type.Boolean()),

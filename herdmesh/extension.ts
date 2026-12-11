@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { Type } from "typebox";
-import { StringEnum } from "@earendil-works/pi-ai";
 import { getMarkdownTheme, SessionManager, type ExtensionAPI, type Theme } from "@earendil-works/pi-coding-agent";
 import { Container, Markdown, Text } from "@earendil-works/pi-tui";
 import { herdr, resultValue } from "./herdr.js";
@@ -137,7 +136,7 @@ export function createHerdmeshExtension(
     id: agent.id, name: agent.name, role: agent.role, paneId: agent.paneId, tabId: agent.tabId,
     workspaceId: agent.workspaceId, parentPaneId: agent.parentPaneId, parentAgent: agent.parentAgent,
     cwd: agent.cwd, registryCwd: agent.registryCwd, task: agent.task === undefined ? undefined : clipUtf8(agent.task, 256, "…"), state: agent.state, persistent: agent.persistent,
-    peerGroup: agent.peerGroup, peerRoster: agent.peerRoster?.slice(0, MAX_PEER_GROUP_WORKERS).map((peer) => compactPeerIdentity(peer as unknown as Record<string, unknown>) as PeerIdentity),
+    peerGroup: agent.peerGroup, peerRoster: agent.peerRoster?.slice(0, MAX_PEER_GROUP_WORKERS).map((peer) => compactPeerIdentity({ ...peer })),
     createdAt: agent.createdAt, updatedAt: agent.updatedAt, completedAt: agent.completedAt,
     activeOperation: compactOperationDetails(agent.activeOperation), notify: agent.notify,
   });
@@ -389,7 +388,7 @@ export function createHerdmeshExtension(
       monitorExisting(current);
     }, 0);
     // A pending restart must never keep the host event loop alive.
-    (timer as unknown as { unref?: () => void }).unref?.();
+    timer.unref();
     timers.add(timer);
   };
 
@@ -558,7 +557,7 @@ export function createHerdmeshExtension(
 
   pi.registerTool({
     name: "herd_manage", label: "Load Herdmesh controls", description: "Activate optional Herdmesh tools.",
-    parameters: Type.Object({ tools: Type.Optional(Type.Array(StringEnum([...LAZY_HERD_TOOLS] as [string, ...string[]]), { minItems: 1, maxItems: 8 })) }),
+    parameters: Type.Object({ tools: Type.Optional(Type.Array(Type.Enum([...LAZY_HERD_TOOLS] as [string, ...string[]], { type: "string" }), { minItems: 1, maxItems: 8 })) }),
     async execute(_id, params) {
       const requested = params.tools ?? [...LAZY_HERD_TOOLS];
       const active = typeof (pi as any).getActiveTools === "function" ? (pi as any).getActiveTools() as string[] : [];
@@ -570,7 +569,7 @@ export function createHerdmeshExtension(
 
   pi.registerTool({
     name: "herd_diagnostics", label: "Herdmesh diagnostics", description: "Bounded aggregate health snapshot.",
-    parameters: Type.Object({ format: Type.Optional(StringEnum(["json", "text"] as const)) }),
+    parameters: Type.Object({ format: Type.Optional(Type.Enum(["json", "text"] as const, { type: "string" })) }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
       let intercom: { available: boolean; statuses: string[] } | undefined;
       try {
@@ -595,7 +594,7 @@ export function createHerdmeshExtension(
   pi.registerTool({
     name: "herd_report", label: "Submit structured worker report", description: "Submit the current managed worker operation's structured terminal report. Available to workers; terminal scraping is only a fallback.",
     parameters: Type.Object({
-      outcome: StringEnum(["completed", "blocked", "failed", "interrupted"] as const),
+      outcome: Type.Enum(["completed", "blocked", "failed", "interrupted"] as const, { type: "string" }),
       files: Type.Optional(Type.Array(Type.String({ maxLength: MAX_REPORT_ITEM_CHARS }), { maxItems: MAX_REPORT_ITEMS })),
       checks: Type.Optional(Type.Array(Type.String({ maxLength: MAX_REPORT_ITEM_CHARS }), { maxItems: MAX_REPORT_ITEMS })),
       risks: Type.Optional(Type.Array(Type.String({ maxLength: MAX_REPORT_ITEM_CHARS }), { maxItems: MAX_REPORT_ITEMS })),
@@ -658,7 +657,7 @@ export function createHerdmeshExtension(
       names: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 64 }), { minItems: 1, maxItems: 128, description: "Optional names matching tasks by index." })),
       workers: Type.Optional(Type.Array(SpawnSpec, { minItems: 1, maxItems: 128, description: "Per-worker spawn specifications; each worker can override persistence, profile, context, limits, cwd and timeout." })),
       maxConcurrency: Type.Optional(Type.Number({ minimum: 1, maximum: 128, description: "Maximum simultaneous worker startups. Default: 4." })),
-      failureMode: Type.Optional(StringEnum(["rollback", "keep-successful"] as const, { description: "Batch startup failure policy. Default: rollback." })),
+      failureMode: Type.Optional(Type.Enum(["rollback", "keep-successful"] as const, { type: "string", description: "Batch startup failure policy. Default: rollback." })),
       peerGroup: Type.Optional(Type.Boolean({ description: "Wait for every worker to appear in Intercom before delivering any task, then inject the resolved peer roster." })),
       readinessTimeoutMs: Type.Optional(Type.Number({ minimum: 1000, maximum: 120000 })),
       persistent: Type.Optional(Type.Boolean({ description: "Keep the pane/session reusable after settlement; successful turns become idle and blocked/failed/interrupted turns remain resumable. Default: false." })),
@@ -668,7 +667,7 @@ export function createHerdmeshExtension(
       cwd: Type.Optional(Type.String({ minLength: 1, maxLength: 4096 })),
       timeoutMs: Type.Optional(Type.Number({ minimum: 1000, maximum: DAY_MS, description: "Worker operation deadline." })),
       waitTimeoutMs: Type.Optional(Type.Number({ minimum: 100, maximum: DAY_MS, description: "Parent wait deadline; does not change the worker operation deadline." })),
-      context: Type.Optional(StringEnum(["fresh", "fork", "handoff"] as const, { default: "fresh", description: "fresh is lean; fork copies the active branch; handoff injects only curated summary/file paths." })),
+      context: Type.Optional(Type.Enum(["fresh", "fork", "handoff"] as const, { type: "string", default: "fresh", description: "fresh is lean; fork copies the active branch; handoff injects only curated summary/file paths." })),
       handoff: Type.Optional(Type.String({ maxLength: 16000 })),
       contextFiles: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 4096 }), { maxItems: 64 })),
       wait: Type.Optional(Type.Boolean({ description: "Wait inline for completion after every requested worker has started." })),
@@ -1251,7 +1250,7 @@ export function createHerdmeshExtension(
       operationIds: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { minItems: 1, maxItems: 128, description: "Array selectors; may be combined with targets, but not singular selectors." })),
       targets: Type.Optional(Type.Array(AgentId, { minItems: 1, maxItems: 128, description: "Array selectors; may be combined with operationIds, but not singular selectors." })),
       full: Type.Optional(Type.Boolean({ description: "Return a bounded model-visible projection, not an unbounded dump. For complete durable data use field=record (or another field) with offset/limitBytes." })),
-      field: Type.Optional(StringEnum(["report.raw", "operation.prompt", "report.files", "report.checks", "report.risks", "record"] as const, { description: "Return one durable field page. field cannot be combined with full or array selectors." })),
+      field: Type.Optional(Type.Enum(["report.raw", "operation.prompt", "report.files", "report.checks", "report.risks", "record"] as const, { type: "string", description: "Return one durable field page. field cannot be combined with full or array selectors." })),
       offset: Type.Optional(Type.Number({ minimum: 0, maximum: 10_000_000, description: "UTF-8 byte offset; only valid with field." })),
       limitBytes: Type.Optional(Type.Number({ minimum: 128, maximum: MAX_RESULT_FIELD_BYTES, description: "UTF-8 page size; only valid with field." })),
     }),

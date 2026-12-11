@@ -1,5 +1,4 @@
 import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { StringEnum } from "@earendil-works/pi-ai";
 import { randomUUID } from "crypto";
 import { Type } from "typebox";
 import { Text } from "@earendil-works/pi-tui";
@@ -674,13 +673,13 @@ export default function piIntercomExtension(pi: ExtensionAPI) {
           scheduleReconnect();
         }
         throw toError(error);
-      } finally {
-        if (reconnectPromise === nextReconnectPromise) {
-          reconnectPromise = null;
-          reconnectPromiseGeneration = null;
-        }
       }
-    })();
+    })().finally(() => {
+      if (reconnectPromise === nextReconnectPromise) {
+        reconnectPromise = null;
+        reconnectPromiseGeneration = null;
+      }
+    });
     reconnectPromise = nextReconnectPromise;
     reconnectPromiseGeneration = generationAtStart;
     return nextReconnectPromise;

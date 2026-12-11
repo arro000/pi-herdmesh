@@ -1,141 +1,87 @@
-<p align="center">
+<div align="center">
   <img src="assets/herdmesh-mark.svg" alt="Herdmesh" width="560">
-</p>
 
-<p align="center"><strong>Visible, lifecycle-safe Pi workers orchestrated through Herdr.</strong></p>
+  <p><strong>Delegate work to visible Pi agents in Herdr and message local Pi sessions.</strong></p>
 
-Herdmesh is a [Pi](https://pi.dev) extension for delegating work to visible Herdr panes. Workers receive isolated context; the spawning session owns monitoring, results, and cleanup.
+  [![Node.js 22.19+](https://img.shields.io/badge/Node.js-22.19%2B-339933?style=flat-square&logo=nodedotjs&logoColor=white)](#requirements)
+  [![CI](https://github.com/arro000/pi-herdmesh/actions/workflows/ci.yml/badge.svg)](https://github.com/arro000/pi-herdmesh/actions/workflows/ci.yml)
+  [![MIT License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
+</div>
 
-**Artwork:** [cover/mark](assets/herdmesh-mark.svg) · [icon](assets/herdmesh-icon.svg)
+## Why Herdmesh?
 
-## Quick start
+When you delegate a task, you want to see what the worker is doing and find its result even after the pane closes. Herdmesh gives each worker a visible [Herdr](https://herdr.dev/) pane while the parent [Pi](https://pi.dev/) session tracks the operation, records the outcome, and handles cleanup.
 
-Requirements: Pi coding agent, Herdr 0.8+, and Node.js 20+.
+## Highlights
 
-From a checkout:
+- **Visible workers:** follow work in Herdr splits or tabs. Panes close after the worker finishes by default; opt into persistence to reuse one.
+- **Explicit context:** start fresh, hand over a short summary and selected paths, or fork the current branch within a size budget.
+- **Batch delegation:** start several workers with bounded concurrency and choose whether to roll back or keep successful launches if startup fails.
+- **Durable results:** read the recorded outcome by operation ID and paginate long reports without replaying them into the model context.
+- **Local messaging:** use the bundled [Intercom](intercom/README.md) to contact specific Pi sessions from `/intercom`, `Alt+M`, or the `intercom` tool.
 
-```bash
-npm install
-pi install /absolute/path/to/pi-herdmesh
-```
+## How It Works
 
-For a temporary checkout without installing:
+1. Open a Pi session inside Herdr and ask: “Start one temporary worker to review `CONTRIBUTING.md` for unclear setup steps. Use fresh context, don't edit any files, and wait for its report.”
+2. Pi uses `herd_spawn` to open a pane and returns an operation ID. The worker reports its outcome before the temporary pane closes.
+3. Use `herd_result` with that ID to read the saved result. If you started the worker without waiting, use `herd_wait` to wait without interrupting it.
 
-```bash
-pi -e ./index.ts
-```
+See the [examples](examples/README.md) for copyable tool calls, or the [Herdmesh skill](skills/herdmesh/SKILL.md) for tool options, profiles, and limits.
 
-After installing, restart Pi. The extension registers the `herd_*` tools and the bundled `herdmesh` skill. The package also bundles the Intercom messaging subsystem; see [`intercom/README.md`](intercom/README.md).
+## Requirements
 
-For a published release, install the published package and pin a version when reproducibility matters:
+- Node.js **22.19.0 or newer** and [Pi](https://pi.dev/) **1.9.1 or newer** for this checkout.
+- [Herdr](https://github.com/herdrdev/herdr) **0.8 or newer**, running locally for worker panes. Direct Intercom messaging between already-running Pi sessions does not require Herdr.
+- Git and npm to install from a checkout. You'll need a model configured in Pi to run agent tasks, but not to run the local checks below.
 
-```bash
-pi install npm:pi-herdmesh@0.3.0
-```
+## Installation
 
-Replace `0.3.0` with the release you have selected. Use `npm pack --dry-run` before publishing to verify the archive; see [CONTRIBUTING.md](CONTRIBUTING.md#release-checklist).
-
-## End-to-end example
-
-Ask Pi to make one ephemeral worker, wait for its terminal result, and inspect the durable report:
-
-```typescript
-herd_spawn({
-  name: "api-review",
-  task: "Review the API error handling. Report findings and do not edit files.",
-  context: "fresh",
-  wait: true
-})
-// The result includes the complete operationId and a compact summary.
-
-herd_wait({ operationId: "<operation-id>" })
-herd_result({ operationId: "<operation-id>" })
-```
-
-`herd_spawn` is asynchronous by default and workers are **ephemeral by default**. Pass `persistent: true` when a pane/session must remain reusable, then use `herd_resume` for a new correlated turn. For multiple workers, use `workers` when their properties differ, or `tasks` when they share options; `wait: true` is opt-in. `herd_wait` accepts `operationIds` or `targets` to wait for a batch without interrupting it; `herd_result` accepts the same array selectors for compact aggregate results.
-
-## Examples
-
-Copy-paste tool-call walkthroughs are indexed in [`examples/README.md`](examples/README.md): planner/worker handoffs, peer-group batches, persistent resume, timeout recovery, nested orchestration, and result pagination.
-
-## Guarantees and limitations
-
-### Production guarantees
-
-- **Owned lifecycle:** only the spawning Pi process monitors and closes its workers. A current terminal report (`completed`, `blocked`, `failed`, or `interrupted`) remains authoritative if Herdr briefly reports `idle` or `done`.
-- **Visible execution:** each worker runs in a Herdr tab or split; ephemeral workers close after settlement unless persistence was explicitly requested.
-- **Correlated results:** operation IDs are complete UUIDs and remain the selector for `herd_wait`, `herd_result`, and `herd_peek`. Durable result fields are paginated rather than replayed wholesale into model context.
-- **Bounded context:** model-visible tool output and rendered prompts are bounded by UTF-8 byte budgets. `full: true` is still a bounded projection; use `herd_result` field pagination for durable data.
-- **Recoverable state:** runtime files are written atomically so monitoring can reconcile after a reload. Registry (`herdr-agents.json`) and terminal results (`herdr-results.json`) use a `{"schemaVersion": 1, ...}` envelope; 0.2.x bare arrays and legacy result envelopes remain readable and are upgraded on the next write (or via the exported migration helpers). Before upgrading/replacing legacy or corrupt data, a `.bak` copy is retained. Unknown future schema versions are read-only and never overwritten.
-- **Fork preflight:** inherited branches are rejected before launch when they exceed 49,152 serialized UTF-8 bytes or an estimated 12,000 tokens; use a concise `context: "handoff"` instead.
-
-### Limitations and responsibility
-
-- Herdmesh requires a running Herdr installation and local Pi sessions; it does not provide remote workers.
-- Bounds protect the orchestrator context, not a worker's task or its external tools. Keep prompts, handoffs, and requested files scoped.
-- `timeoutMs` is a worker deadline; `waitTimeoutMs` only limits the parent's wait. A wait timeout does not interrupt the worker.
-- `herd_list` and `herd_peek` expose live pane state, while `herd_result` exposes the semantic terminal operation record.
-- Intercom is same-machine local IPC. Every participating Pi process must load this package and have Intercom enabled; launching only with `pi -e ./index.ts` does not automatically pass a CLI extension flag to child processes. Intercom limitations and cancellation semantics are documented in [`intercom/README.md`](intercom/README.md).
-- Package upgrades are process boundaries: close or settle managed workers and restart all participating Pi sessions after updating. Do not mix already-running old extension code with newly launched workers from a newer checkout while runtime schema files are being migrated.
-
-## Tools
-
-| Tool | Use |
-| --- | --- |
-| `herd_spawn` | Start one or more workers (ephemeral unless `persistent: true`) |
-| `herd_wait` | Wait for terminal results without interrupting workers |
-| `herd_ask` | Ask an idle managed worker and wait for its reply |
-| `herd_result` | Read persisted results; use `field` pagination for complete data |
-| `herd_peek` / `herd_list` | Inspect live state and diagnostics |
-| `herd_resume` | Start another correlated turn for a persistent or blocked worker |
-| `herd_send` | Steer active work without waiting; use for blockers, not routine peer relay |
-| `herd_report` | Submit a structured worker report |
-| `herd_interrupt` / `herd_close` | Interrupt or close managed work |
-| `herd_manage` | Lazily enable optional lifecycle and diagnostic controls |
-| `herd_diagnostics` | Read-only bounded aggregate health snapshot (JSON or text) |
-
-Workers retain `herd_report` and `herd_send`; orchestrator-only tools are disabled in workers by default. Set `allowNestedHerd: true` only when nested orchestration is intentional. Use an exact project-local profile name from `.pi/agents/<name>.md` or `.agents/agents/<name>.md`; there is no implicit `default` profile.
-
-For batches, `maxConcurrency` defaults to 4, `failureMode` defaults to `rollback`, and `peerGroup: true` waits for each newly launched worker's Intercom identity before task delivery (maximum 32 workers). `notify` supports `always`, `if-not-waited`, `blockers-only` (default), and `never`.
-
-### Reports, profiles, and durable fields
-
-A managed worker should submit `herd_report` with an `outcome` of `completed`, `blocked`, `failed`, or `interrupted`, plus optional `files`, `checks`, `risks`, and `summary`. If no structured report is submitted, terminal text is used as a fallback. `herd_result` supports singular selectors (`operationId` or `target`) and array selectors (`operationIds` or `targets`); `field` pagination is for one result only and cannot be combined with `full` or array selectors. For example:
-
-```typescript
-herd_result({
-  operationId: "<operation-id>",
-  field: "record",
-  offset: 0,
-  limitBytes: 8192
-})
-```
-
-The page response includes `nextOffset` when more UTF-8 bytes remain. Profiles are project-local Markdown files in `.pi/agents/<name>.md` or `.agents/agents/<name>.md`; the nearest root is used and `.pi/agents` wins on a name collision. `agent` must be an exact profile name. Runtime state is stored under `.pi/runtime/` and should not be committed.
-
-## Troubleshooting
-
-- **No tools after installation:** restart Pi and verify the extension with `npm run check:load` (or run `pi -e ./index.ts --list-models` from the checkout).
-- **After an upgrade:** settle/close workers first, then restart every participating Pi session so parent and workers use the same extension and runtime schema version.
-- **Worker is not visible:** verify Herdr 0.8+ is installed and that the requested `cwd` exists. Use `herd_peek` or `herd_list` for live diagnostics.
-- **A wait timed out:** the worker is not interrupted. Reuse the complete `operationId` with `herd_peek` or `herd_result`; pass `timeoutMs` only when an explicit wait deadline is needed.
-- **A result appears idle/done unexpectedly:** inspect `herd_result`; semantic `blocked`, `failed`, or `interrupted` outcomes take precedence over a transient pane state.
-- **Fork rejected before launch:** shorten the task/profile or switch to `context: "handoff"` with a concise summary and `contextFiles`.
-- **Intercom peer missing:** in both sessions run `intercom({ action: "status" })`; confirm the extension is loaded, `enabled` is not false, and both sessions use the same machine. Use stable session IDs when names are ambiguous.
-
-## Development
-
-Canonical checks:
+Install from a local checkout; Herdmesh is not currently published on npm.
 
 ```bash
-npm install
+git clone https://github.com/arro000/pi-herdmesh.git
+cd pi-herdmesh
+npm ci
+pi install "$PWD"
+```
+
+Restart Pi, then open a session inside Herdr. To try the extension in a single session without installing it, run `pi -e ./index.ts` from the checkout. That flag does not carry over to child processes; install the package for workflows that need workers to load Herdmesh and Intercom as well.
+
+## Develop From Source
+
+Pi loads the TypeScript sources directly; there is no separate build artifact. From the repository root:
+
+```bash
+npm ci
 npm run check
-npm run test:coverage
 npm run check:pack
 ```
 
-`npm run check` runs typechecking, deterministic fuzz/short-soak coverage, the model-free lifecycle and Intercom suites, and extension loading. `npm run test:coverage` enforces the release thresholds. For longer stress runs, set `HERDMESH_SOAK_ITERATIONS` or `INTERCOM_SOAK_ITERATIONS` before running the corresponding soak test. `npm run check:pack` inspects package contents without publishing. Focused checks are listed in [CONTRIBUTING.md](CONTRIBUTING.md#isolated-checks).
+`check` runs typechecking, the model-free tests, and a load check through Pi's extension loader. `check:pack` previews the npm archive without publishing. See [Contributing](CONTRIBUTING.md) for focused checks, coverage, and the release process.
 
-## Security and license
+## Privacy And Safety
 
-Pi extensions execute with the user's permissions. Review source before installation and report vulnerabilities as described in [SECURITY.md](SECURITY.md). Herdmesh is available under the [MIT license](LICENSE).
+- Workers run with your permissions, not inside a sandbox. Review the project and any agent profiles before starting a worker. Configured model providers and tools may send data outside the machine.
+- Task records and reports are written under `.pi/runtime/`. Intercom routes messages over local IPC and can store inbound messages in Pi session history. By default, an inbound message can start a turn; see [Intercom configuration](intercom/README.md#config) to restrict that behavior.
+- `waitTimeoutMs` only stops the parent from waiting; `timeoutMs` limits the worker. Use the operation ID to check a worker after a wait timeout.
+- Before upgrading, settle or close managed workers, then restart all participating Pi sessions so they use the same code and runtime schema.
+
+## Project Structure
+
+```text
+index.ts       Registers Herdmesh and Intercom with Pi
+herdmesh/      Worker lifecycle, Herdr integration, and durable results
+intercom/      Local broker, session messaging, and terminal UI
+skills/        Herdmesh skill
+examples/      Tool-call walkthroughs
+scripts/       Pi extension load check
+assets/        Project artwork
+```
+
+## Contributing
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request. For usage and bug reports, use [GitHub Issues](https://github.com/arro000/pi-herdmesh/issues). Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
+
+## License
+
+Herdmesh is available under the [MIT License](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for Intercom's attribution.

@@ -1,7 +1,6 @@
 import { randomUUID } from "crypto";
 import { resolve as resolvePath } from "node:path";
 import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { Text } from "@earendil-works/pi-tui";
 import type { IntercomClient } from "./broker/client.ts";
@@ -152,7 +151,7 @@ export function registerIntercomTools(pi: ExtensionAPI, core: IntercomCore): voi
         "Do not use contact_supervisor for routine completion handoffs; return the final subagent result normally.",
       ],
       parameters: Type.Object({
-        reason: StringEnum(["need_decision", "progress_update", "interview_request"] as const, {
+        reason: Type.Enum(["need_decision", "progress_update", "interview_request"] as const, { type: "string",
           description: "Contact reason: 'need_decision' waits for a reply; 'interview_request' sends structured questions and waits for a reply; 'progress_update' sends a non-blocking update",
         }),
         message: Type.Optional(Type.String({
@@ -163,7 +162,7 @@ export function registerIntercomTools(pi: ExtensionAPI, core: IntercomCore): voi
           description: Type.Optional(Type.String()),
           questions: Type.Array(Type.Object({
             id: Type.String(),
-            type: StringEnum(["single", "multi", "text", "image", "info"] as const, {
+            type: Type.Enum(["single", "multi", "text", "image", "info"] as const, { type: "string",
               description: "Question type: single, multi, text, image, or info",
             }),
             question: Type.String(),
@@ -438,7 +437,7 @@ Usage:
       "Use to coordinate with other local pi sessions: list peers, send updates, ask for help, or check intercom connectivity.",
 
     parameters: Type.Object({
-      action: StringEnum(["list", "list-cwd", "send", "ask", "reply", "pending", "status", "cancel"] as const, {
+      action: Type.Enum(["list", "list-cwd", "send", "ask", "reply", "pending", "status", "cancel"] as const, { type: "string",
         description: "Action: 'list', 'list-cwd', 'send', 'ask', 'reply', 'pending', 'status', or 'cancel'",
       }),
       to: Type.Optional(Type.String({
@@ -449,7 +448,7 @@ Usage:
         maxLength: INTERCOM_MAX_TEXT_BYTES,
       })),
       attachments: Type.Optional(Type.Array(Type.Object({
-        type: StringEnum(["file", "snippet", "context"] as const),
+        type: Type.Enum(["file", "snippet", "context"] as const, { type: "string" }),
         name: Type.String({ maxLength: INTERCOM_MAX_ATTACHMENT_NAME_BYTES }),
         content: Type.String({ description: "Attachment content; all attachment contents combined may not exceed 64 KiB encoded as UTF-8." }),
         language: Type.Optional(Type.String({ maxLength: INTERCOM_MAX_ATTACHMENT_LANGUAGE_BYTES })),

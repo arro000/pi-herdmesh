@@ -4,10 +4,10 @@ Thanks for helping improve Herdmesh. Keep changes focused, observable, and compa
 
 ## Setup
 
-Requirements are Node.js 20+, Pi coding agent, and Herdr 0.8+.
+Use Node.js 22.19.0 or newer. `npm ci` installs the locked Pi SDK for development. You only need a running Herdr and a configured Pi model to try real workers.
 
 ```bash
-npm install
+npm ci
 ```
 
 Do not commit runtime state from `.pi/runtime/` or generated package archives.
@@ -21,17 +21,17 @@ Run the smallest relevant check while iterating, then run the full checks before
 | `npm run typecheck` | TypeScript typecheck (`tsc --noEmit`) |
 | `npm test` | Root model-free tests, lifecycle tests, and the bundled Intercom test suite |
 | `npm run test:intercom` | Intercom subsystem tests only (`node intercom/test-runner.mjs`) |
-| `npm run check:load` | Load the extension through Pi |
+| `npm run check:load` | Load Herdmesh and Intercom through Pi and check tool registration |
 | `npm run check:pack` | Inspect the npm archive contents with `npm pack --dry-run` |
 | `npm run check` | Typecheck, all tests, and extension loading |
 
 For lifecycle changes, cover normal completion, blocker, interruption, reload, persistent resume, failed startup, close races, and ephemeral cleanup as applicable. Verify that a terminal `blocked`, `failed`, or `interrupted` outcome is not overwritten by a transient Herdr `idle`/`done` state. For context and serialization changes, test UTF-8 boundaries, truncation markers, pagination, and rejection before child launch.
 
-For Intercom changes, cover direct `send`, blocking `ask`, explicit `replyTo` with concurrent asks, pending-ask fallback, delivery state, and `cancel` ownership/state semantics. Preserve the standalone package tests as well as the root package's bundled layout.
+For Intercom changes, cover direct `send`, blocking `ask`, explicit `replyTo` with concurrent asks, pending-ask fallback, delivery state, and `cancel` ownership/state semantics. Keep the tests in the root package compatible with the bundled layout.
 
 ## Coverage expectations
 
-There is no repository-wide coverage threshold or dedicated coverage script. Every behavior change must have a focused regression test; do not treat a passing typecheck as coverage. When measuring locally, use the Node test runner with the coverage tool used by your CI or environment (for example, `npx c8 npm test`) and review changed modules for untested branches. If a change intentionally leaves a branch untested, explain why in the pull request.
+Run `npm run test:coverage` to measure the model-free suite with c8. The check requires 75% lines, statements, and branches, and 80% functions across its configured scope. Add focused regression tests for behavior changes; a passing aggregate threshold does not cover every changed branch.
 
 ## Pull requests
 
@@ -64,12 +64,14 @@ Fork context has a fixed preflight budget (49,152 serialized bytes and an approx
 
 ## Release checklist
 
+The [release workflow](.github/workflows/release.yml) starts when a GitHub Release is published. It verifies that the tag matches `v<package.json version>`, runs the checks, and publishes to npm with provenance using the configured `NPM_TOKEN`. Pushing a tag alone does not publish to npm.
+
 Before publishing a release:
 
-- [ ] Update the root version and confirm the standalone bundled Intercom version/compatibility statement is intentional.
+- [ ] Update the package version and document any Intercom compatibility changes.
 - [ ] Run `npm run check` and `npm run check:pack` from a clean checkout.
 - [ ] Inspect the dry-run archive: source needed at runtime, `skills/`, `intercom/`, artwork, and required legal/readme files are included; tests and runtime state are excluded.
 - [ ] Verify local documentation links and image paths, including `README.md`, `intercom/README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `LICENSE`, and the artwork under `assets/`.
 - [ ] Check that install instructions match the package name and release channel; test installation from the generated archive when practical.
 - [ ] Review the changelog/release notes for lifecycle, API, compatibility, and known limitation changes without claiming unsupported guarantees.
-- [ ] Tag and publish only after the archive and extension-load check pass; record the published version and archive checksum in the release record.
+- [ ] Publish the GitHub Release only after the archive and extension-load check pass.

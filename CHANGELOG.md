@@ -4,6 +4,10 @@ All notable changes to Herdmesh after the `v0.2.0` release are documented here.
 
 ## [Unreleased]
 
+- Update to Pi 1.9.1 and refresh the locked dependencies and CI actions. The minimum Node.js version is now 22.19.0.
+- Check the bundled entry point and tool registration through Pi's extension loader without a model or Herdr.
+- Document checkout installation and separate local messaging from Herdr worker requirements.
+
 ## [0.3.0] - 2026-08-23
 
 This release consolidates the post-`v0.2.0` orchestration, lifecycle, safety,

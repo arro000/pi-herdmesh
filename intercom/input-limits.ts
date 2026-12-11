@@ -98,13 +98,14 @@ export function compactIntercomStructuredReply(value: unknown, maxBytes = 4 * 10
     const item = response as Record<string, unknown>;
     const id = typeof item.id === "string" ? truncateIntercomUtf8(item.id, 128) : "";
     const raw = item.value;
-    const boundedValue = typeof raw === "string"
-      ? truncateIntercomUtf8(raw, 512)
-      : Array.isArray(raw)
-        ? raw.slice(0, 32).map((entry) => typeof entry === "string" ? truncateIntercomUtf8(entry, 256) : undefined)
-        : undefined;
+    let boundedValue: string | (string | undefined)[] | undefined;
+    if (typeof raw === "string") {
+      boundedValue = truncateIntercomUtf8(raw, 512);
+    } else if (Array.isArray(raw)) {
+      boundedValue = raw.slice(0, 32).map((entry) => typeof entry === "string" ? truncateIntercomUtf8(entry, 256) : undefined);
+    }
     return { id, value: boundedValue };
-  }).filter((entry): entry is { id: string; value: unknown } => Boolean(entry));
+  }).filter((entry) => entry !== undefined);
   for (let count = compacted.length; count >= 0; count -= 1) {
     const result = { responses: compacted.slice(0, count) };
     if (Buffer.byteLength(JSON.stringify(result), "utf8") <= maxBytes) return result;
